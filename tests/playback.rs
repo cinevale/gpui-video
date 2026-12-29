@@ -4,7 +4,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{H264, HEVC, media, open_muted, poll_until};
+use common::{H264, HEVC, MKV, media, open_muted, poll_until};
 use gpui_video::convert::{Colour, Matrix, Range};
 use gpui_video::{Player, Source, State};
 
@@ -33,6 +33,37 @@ fn opens_paused_with_ffprobes_duration_and_tracks() {
     assert_eq!(tracks.len(), 2, "{tracks:?}");
     let second = tracks[1].index;
     player.select_audio_track(second).expect("listed track");
+}
+
+/// Switching the audio track reaches the decoder: with an audio device, lumina publishes the new selection only
+/// after its audio decoder opened the new stream (frame_queue.rs:1189-1197), and playback goes on from there.
+#[test]
+fn switching_audio_tracks_changes_the_decoded_stream() {
+    let Some(mut player) = open_muted(MKV) else {
+        return;
+    };
+    player.play();
+    poll_until(&mut player, OPEN, "playing", |p, frames| {
+        frames.len() > 5 && p.audio_tracks().len() == 2
+    });
+    let (first, second) = (
+        player.audio_tracks()[0].index,
+        player.audio_tracks()[1].index,
+    );
+    assert_ne!(player.selected_audio_track(), Some(second));
+    player.select_audio_track(second).expect("listed track");
+    poll_until(&mut player, OPEN, "the AC-3 track decoding", |p, _| {
+        p.selected_audio_track() == Some(second)
+    });
+    let at = player.position();
+    poll_until(&mut player, OPEN, "playback after the switch", |p, _| {
+        p.position() > at + Duration::from_secs(1)
+    });
+    player.select_audio_track(first).expect("listed track");
+    poll_until(&mut player, OPEN, "back to the MP3 track", |p, _| {
+        p.selected_audio_track() == Some(first)
+    });
+    assert!(player.select_audio_track(99).is_err());
 }
 
 #[test]
