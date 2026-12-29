@@ -1,0 +1,4 @@
+# Tests may unwrap and expect (AGENTS.md section 4: "outside tests").
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

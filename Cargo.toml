@@ -8,6 +8,10 @@ repository = "https://github.com/cinevale/gpui-video"
 publish = false
 
 [dependencies]
+# Pinned by exact rev (AGENTS.md section 3). lumina decodes, plays audio and paces frames; default features
+# (ffmpeg, device-audio) are the ones the player needs.
+lumina-video-core = { git = "https://github.com/lumina-video/lumina-video", rev = "0ec8e0693f00ec8990343dd94b69a4b6524defc2" }
+thiserror = "2"
 
 # The AGENTS.md section 4 lint floor; allow a lint only per item, with a reason.
 [lints.rust]
