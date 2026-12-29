@@ -18,6 +18,8 @@
 #   bbb-2160p-pq-10s.mp4     3840x2160 HEVC Main 10, BT.2020 + SMPTE ST 2084 (HDR10) with SDR white placed at
 #                            203 nits (BT.2408), so nothing is brighter than reference white
 #   bbb-1080p-hlg-10s.mp4    HEVC Main 10, BT.2020 + ARIB STD-B67 (HLG)
+#   bbb-720p-yuvj420p-10s.mp4 1280x720 H.264 in full-range "JPEG" yuvj420p, as many phone and screen recordings
+#                            are (lumina decodes it to RGBA)
 #   bbb-1080p-tracks-30s.mkv the H.264 cut remuxed to Matroska with both audio tracks and two subtitle tracks
 #                            written by this script (SRT English, ASS French; the subtitle text is ours, CC0)
 #
@@ -109,6 +111,10 @@ derive bbb-1080p-hlg-10s.mp4 "${cut[@]}" \
     "${x265_10[@]}" \
     -x265-params "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited:log-level=error" \
     -color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -color_range tv
+derive bbb-720p-yuvj420p-10s.mp4 "${cut[@]}" \
+    -vf "scale=1280:720:in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=pc,format=yuvj420p" \
+    -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuvj420p \
+    -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range pc
 
 cat > "$src/tracks-en.srt" <<'EOF'
 1

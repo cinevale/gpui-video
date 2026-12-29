@@ -6,8 +6,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    AV1, H264, HEVC, HEVC_10BIT, HLG, MKV, PQ, SD_BT601, VP9, ffprobe_colour, media, open_muted,
-    poll_until,
+    AV1, H264, HEVC, HEVC_10BIT, HLG, MKV, PQ, SD_BT601, VP9, YUVJ, ffprobe_colour, media,
+    open_muted, poll_until, run_tool,
 };
 use gpui_video::convert::PixelFormat;
 
@@ -107,6 +107,69 @@ fn hdr10_pq_4k() {
 #[test]
 fn hlg() {
     plays_and_seeks(HLG, (1920, 1080), PixelFormat::Yuv420p10);
+}
+
+/// Full-range H.264 comes out of lumina as RGBA: it now plays (drawn through GPUI's image path) instead of erroring.
+/// The pixels are lumina's swscale conversion, so they're compared with `FFmpeg`'s own, matrix by matrix.
+#[test]
+fn full_range_h264_plays_as_bgra() {
+    let Some(path) = media(YUVJ) else { return };
+    let path = path.to_str().expect("UTF-8 media path").to_owned();
+    let mut player = open_muted(YUVJ).expect("present");
+    player.play();
+    let frames = poll_until(&mut player, OPEN, "10 frames", |_, f| f.len() >= 10);
+    assert!(frames.windows(2).all(|w| w[0].pts < w[1].pts));
+    let frame = &frames[0];
+    assert_eq!(
+        (frame.width, frame.height, frame.format),
+        (1280, 720, PixelFormat::Rgba)
+    );
+    assert!(
+        frame.pts < Duration::from_millis(100),
+        "first frame at {:?}",
+        frame.pts
+    );
+    let ours = frame.to_bgra().expect("RGBA frames convert to BGRA");
+    assert_eq!(ours.len(), 1280 * 720 * 4);
+    for matrix in ["bt601", "bt709"] {
+        let Some(theirs) = run_tool(
+            "ffmpeg",
+            &[
+                "-v",
+                "error",
+                "-i",
+                &path,
+                "-frames:v",
+                "1",
+                "-vf",
+                &format!("scale=in_color_matrix={matrix}:in_range=pc:out_range=pc:flags=bilinear"),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgra",
+                "-",
+            ],
+        ) else {
+            return;
+        };
+        let mean = |channel: usize| {
+            let sum: u64 = ours
+                .iter()
+                .zip(&theirs)
+                .skip(channel)
+                .step_by(4)
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum();
+            sum / (1280 * 720)
+        };
+        let means = [mean(2), mean(1), mean(0)];
+        eprintln!("{YUVJ} against FFmpeg's {matrix}: mean R, G, B difference {means:?}");
+        // lumina's swscale context is made without the stream's matrix (ffmpeg_media.rs:750-764), so swscale's
+        // default BT.601 is used even for this BT.709-tagged clip.
+        if matrix == "bt601" {
+            assert!(means.iter().all(|&m| m <= 1), "{means:?}");
+        }
+    }
 }
 
 #[test]
