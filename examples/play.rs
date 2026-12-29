@@ -1,7 +1,7 @@
 //! Plays a video file in a GPUI window: space or a click plays and pauses.
 //!
 //! ```sh
-//! cargo run --release --example play -- path/to/video.mp4 [--quit-after SECONDS] [--mute]
+//! cargo run --release --example play -- path/to/video.mp4 [--quit-after SECONDS] [--mute] [--crop W:H] [--aspect W:H]
 //! ```
 //!
 //! With `--quit-after`, it plays from the start, quits after that long and prints what it measured (time to the
@@ -84,13 +84,22 @@ fn report(video: &VideoView, opened: Instant, played_for: Duration) {
     }
 }
 
+/// A "16:9" or "2.35:1" shape as a width/height ratio.
+fn shape(text: &str) -> Option<f32> {
+    let (w, h) = text.split_once(':')?;
+    Some(w.parse::<f32>().ok()? / h.parse::<f32>().ok()?)
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(path) = args.next() else {
-        eprintln!("usage: play <video file> [--quit-after SECONDS] [--mute]");
+        eprintln!(
+            "usage: play <video file> [--quit-after SECONDS] [--mute] [--crop W:H] [--aspect W:H]"
+        );
         std::process::exit(2);
     };
     let (mut quit_after, mut mute) = (None, false);
+    let (mut crop, mut aspect) = (None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--quit-after" => {
@@ -101,6 +110,8 @@ fn main() {
                     .and_then(|secs| Duration::try_from_secs_f64(secs).ok());
             }
             "--mute" => mute = true,
+            "--crop" => crop = args.next().as_deref().and_then(shape),
+            "--aspect" => aspect = args.next().as_deref().and_then(shape),
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -130,7 +141,12 @@ fn main() {
             ..Default::default()
         };
         let opening = cx.open_window(options, move |window, cx| {
-            let video = cx.new(|_| VideoView::new(player));
+            let video = cx.new(|_| {
+                let mut view = VideoView::new(player);
+                view.set_crop(crop);
+                view.set_aspect(aspect);
+                view
+            });
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
             cx.new(|cx| {

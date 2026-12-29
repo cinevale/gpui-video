@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, Corners, ImageFrame, IntoElement, ObjectFit, ParentElement, Render, RenderImage,
-    Styled, VideoSurface, Window, canvas, div,
+    Bounds, ContentMask, Context, Corners, DevicePixels, ImageFrame, IntoElement, ParentElement,
+    Pixels, Render, RenderImage, Size, Styled, VideoSurface, Window, canvas, div, point, px, size,
 };
 
 use crate::convert::VideoFrame;
@@ -56,6 +56,9 @@ pub struct VideoView {
     awaiting_frame: bool,
     error: Option<String>,
     stats: Stats,
+    // Width:height shapes for cropping and for the picture's aspect, like the C++ player's crop and aspect menus.
+    crop: Option<f32>,
+    aspect: Option<f32>,
 }
 
 impl VideoView {
@@ -68,7 +71,21 @@ impl VideoView {
             awaiting_frame: true,
             error: None,
             stats: Stats::default(),
+            crop: None,
+            aspect: None,
         }
+    }
+
+    /// Cuts the picture to a width:height shape (e.g. `2.35`), keeping its middle, like mpv's `video-crop` as
+    /// the C++ player sets it; `None`, zero, negative or not-a-number shows it whole. Call `cx.notify()` after.
+    pub fn set_crop(&mut self, shape: Option<f32>) {
+        self.crop = self::shape(shape);
+    }
+
+    /// Shows the picture in a width:height shape (e.g. `4.0 / 3.0`), stretching it, like mpv's
+    /// `video-aspect-override`; `None` (or an unusable number) keeps the picture's own. Call `cx.notify()` after.
+    pub fn set_aspect(&mut self, shape: Option<f32>) {
+        self.aspect = self::shape(shape);
     }
 
     /// The player, to read its state.
@@ -156,24 +173,148 @@ impl Render for VideoView {
         // shortcut: canvas + paint_surface because the fork exports `surface()` on macOS only (gpui.rs:179),
         // until that export is fixed there.
         let frame = self.frame.clone();
+        let (crop, aspect) = (self.crop, self.aspect);
         div().size_full().bg(gpui::black()).child(
             canvas(
                 |_, _, _| {},
-                move |bounds, (), window, _| match frame {
-                    Some(Picture::Surface(surface)) => {
-                        let fitted = ObjectFit::Contain.get_bounds(bounds, surface.size());
-                        window.paint_surface(fitted, surface);
+                move |bounds, (), window, _| {
+                    let Some(frame) = frame else { return };
+                    let size = match &frame {
+                        Picture::Surface(surface) => surface.size(),
+                        Picture::Image(image) => image.size(0),
+                    };
+                    let (shown, whole) = layout(bounds, size, crop, aspect);
+                    match frame {
+                        // The whole frame is drawn scaled so its cropped part fills `shown`; the mask cuts the rest.
+                        Picture::Surface(surface) => window.with_content_mask(
+                            Some(ContentMask { bounds: shown }),
+                            |window| {
+                                window.paint_surface(whole, surface);
+                            },
+                        ),
+                        Picture::Image(image) => {
+                            // An image the atlas can't take is skipped; the next frame tries again.
+                            let _ = window.paint_image(
+                                shown,
+                                whole,
+                                Corners::default(),
+                                image,
+                                0,
+                                false,
+                            );
+                        }
                     }
-                    Some(Picture::Image(image)) => {
-                        let fitted = ObjectFit::Contain.get_bounds(bounds, image.size(0));
-                        // An image the atlas can't take is skipped; the next frame tries again.
-                        let _ =
-                            window.paint_image(fitted, fitted, Corners::default(), image, 0, false);
-                    }
-                    None => {}
                 },
             )
             .size_full(),
         )
+    }
+}
+
+/// Where a frame of `frame` pixels goes in `bounds`: the rectangle shown (fitted with black bars, in the
+/// `aspect` shape if given, else the cropped picture's own), and where the whole frame must be drawn so that
+/// its middle part in the `crop` shape (if given) fills it.
+// shortcut: treats pixels as square, as the C++ player's crop does; anamorphic files need the pixel aspect.
+fn layout(
+    bounds: Bounds<Pixels>,
+    frame: Size<DevicePixels>,
+    crop: Option<f32>,
+    aspect: Option<f32>,
+) -> (Bounds<Pixels>, Bounds<Pixels>) {
+    #[allow(clippy::cast_precision_loss, reason = "video sizes are exact in f32")]
+    let (w, h) = (frame.width.0.max(1) as f32, frame.height.0.max(1) as f32);
+    let (cw, ch) = match crop {
+        Some(shape) if shape > w / h => (w, w / shape),
+        Some(shape) => (h * shape, h),
+        None => (w, h),
+    };
+    let shape = aspect.unwrap_or(cw / ch);
+    let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let (sw, sh) = if bw / bh > shape {
+        (bh * shape, bh)
+    } else {
+        (bw, bw / shape)
+    };
+    let shown = Bounds {
+        origin: point(
+            bounds.origin.x + px((bw - sw) / 2.0),
+            bounds.origin.y + px((bh - sh) / 2.0),
+        ),
+        size: size(px(sw), px(sh)),
+    };
+    let (sx, sy) = (sw / cw, sh / ch);
+    let whole = Bounds {
+        origin: point(
+            shown.origin.x - px((w - cw) / 2.0 * sx),
+            shown.origin.y - px((h - ch) / 2.0 * sy),
+        ),
+        size: size(px(w * sx), px(h * sy)),
+    };
+    (shown, whole)
+}
+
+/// A width:height shape that can be used: finite and positive.
+fn shape(ratio: Option<f32>) -> Option<f32> {
+    ratio.filter(|r| r.is_finite() && *r > 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(w), px(h)),
+        }
+    }
+
+    fn close(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+        let n = |p: Pixels| f32::from(p);
+        [
+            (a.origin.x, b.origin.x),
+            (a.origin.y, b.origin.y),
+            (a.size.width, b.size.width),
+            (a.size.height, b.size.height),
+        ]
+        .iter()
+        .all(|&(p, q)| (n(p) - n(q)).abs() < 0.01)
+    }
+
+    #[test]
+    fn crop_and_aspect_place_the_picture() {
+        let window = rect(0.0, 0.0, 1280.0, 720.0);
+        let hd = size(DevicePixels(1920), DevicePixels(1080));
+        // Nothing asked: the frame fits the window.
+        let (shown, whole) = layout(window, hd, None, None);
+        assert!(close(shown, window) && close(whole, window));
+        // A 2.35:1 crop keeps the middle: bars above and below, the frame's full width.
+        let (shown, whole) = layout(window, hd, Some(2.35), None);
+        let height = 1280.0 / 2.35;
+        assert!(close(
+            shown,
+            rect(0.0, (720.0 - height) / 2.0, 1280.0, height)
+        ));
+        assert!(close(whole, window), "{whole:?}");
+        // A 4:3 crop of 16:9 trims the sides; the kept middle fills the window's height.
+        let (shown, whole) = layout(window, hd, Some(4.0 / 3.0), None);
+        assert!(close(shown, rect(160.0, 0.0, 960.0, 720.0)));
+        assert!(close(whole, rect(0.0, 0.0, 1280.0, 720.0)), "{whole:?}");
+        // A 4:3 aspect squeezes the whole frame into a 4:3 box.
+        let (shown, whole) = layout(window, hd, None, Some(4.0 / 3.0));
+        assert!(close(shown, rect(160.0, 0.0, 960.0, 720.0)) && close(whole, shown));
+        // Both: the 4:3 middle, stretched to 2:1.
+        let (shown, whole) = layout(window, hd, Some(4.0 / 3.0), Some(2.0));
+        assert!(close(shown, rect(0.0, 40.0, 1280.0, 640.0)));
+        // The 1440 px middle is scaled to 1280, so the 1920 px frame is 1706.67 wide, 213.33 left of the window.
+        assert!(
+            close(whole, rect(-213.333, 40.0, 1706.667, 640.0)),
+            "{whole:?}"
+        );
+        // Bad shapes are ignored rather than dividing by zero.
+        assert_eq!(shape(Some(0.0)), None);
+        assert_eq!(shape(Some(f32::NAN)), None);
+        assert_eq!(shape(Some(-1.0)), None);
+        assert_eq!(shape(Some(1.5)), Some(1.5));
     }
 }
