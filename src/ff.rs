@@ -3,7 +3,7 @@
 
 #![allow(
     unsafe_code,
-    reason = "reads FFmpeg struct fields ffmpeg-next doesn't wrap; every block says why"
+    reason = "reads and sets FFmpeg struct fields ffmpeg-next doesn't wrap; every block says why"
 )]
 
 use ffmpeg_next as ffmpeg;
@@ -93,5 +93,18 @@ pub fn bitmap(rect: &ffmpeg::subtitle::Bitmap<'_>) -> Option<Bitmap> {
             height: u32::try_from(h).ok()?,
             bgra,
         })
+    }
+}
+
+/// Lets the muxer choose the stream's codec tag: a tag copied from another container can be refused (an MP4 muxer
+/// refuses most Matroska tags), and every muxer knows its own for the codec id.
+pub(crate) fn clear_codec_tag(stream: &mut ffmpeg::format::stream::StreamMut) {
+    // SAFETY: `stream` borrows a live AVStream of an output context we own; avformat allocates its codecpar with
+    // it, and nothing else reads it until the header is written.
+    unsafe {
+        let stream = stream.as_mut_ptr();
+        if !(*stream).codecpar.is_null() {
+            (*(*stream).codecpar).codec_tag = 0;
+        }
     }
 }

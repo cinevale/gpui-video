@@ -12,9 +12,11 @@ pub mod convert;
 pub mod element;
 mod ff;
 pub mod player;
+mod record;
 pub mod subtitles;
 
 pub use convert::{ScreenshotError, VideoFrame};
 pub use element::VideoView;
 pub use player::{Player, PlayerError, Source, State};
+pub use record::RecordError;
 pub use subtitles::{SubtitleError, SubtitleImage, SubtitleTrack};
