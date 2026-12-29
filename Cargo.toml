@@ -23,6 +23,19 @@ png = "0.18"
 # in); WTFPL, FFmpeg itself LGPL/GPL. Features as lumina enables them, so one build serves both.
 ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
 
+# Torrents played while they download (feature `torrents`): our librqbit fork, pinned by exact rev (AGENTS.md
+# section 3); its seekable file stream fetches the pieces at the read position first.
+librqbit = { git = "https://github.com/cinevale/rqbit", rev = "d1d661246019da5a3952ccac7c692f319b7e95da", optional = true, default-features = false, features = ["rust-tls"] }
+# The loopback server that hands a torrent file to lumina (src/torrent.rs) runs on tokio, which librqbit already
+# builds on (same 1.x; MIT); librqbit's stream is a tokio AsyncRead + AsyncSeek.
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+# The stream URL's secret token, from the OS's random source. Already built through librqbit and gpui; MIT/Apache-2.0.
+getrandom = { version = "0.3", optional = true }
+
+[features]
+default = []
+torrents = ["dep:librqbit", "dep:tokio", "dep:getrandom"]
+
 [build-dependencies]
 # Finds libass (subtitle rendering, linked by src/ass.rs) through pkg-config. Already a build dependency of
 # ffmpeg-sys-next; MIT/Apache-2.0.
