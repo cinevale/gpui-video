@@ -1,5 +1,9 @@
 //! `VideoView`: a GPUI view that owns a [`Player`] and draws its frames.
 
+#![forbid(unsafe_code)]
+
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,6 +14,7 @@ use gpui::{
 
 use crate::convert::VideoFrame;
 use crate::player::{Player, State};
+use crate::subtitles::SubtitleImage;
 
 /// The picture being shown: a YUV surface, or a BGRA image for the RGBA frames lumina makes of other formats.
 #[derive(Clone)]
@@ -59,6 +64,11 @@ pub struct VideoView {
     // Width:height shapes for cropping and for the picture's aspect, like the C++ player's crop and aspect menus.
     crop: Option<f32>,
     aspect: Option<f32>,
+    // The subtitle shown, and the GPUI image made of it.
+    subtitle: Option<(SubtitleImage, Arc<RenderImage>)>,
+    // The size the picture was last painted at, in device pixels: what subtitles are rendered for. Written by the
+    // paint closure, read by the next render (one repaint late after a resize).
+    display: Rc<Cell<(u32, u32)>>,
 }
 
 impl VideoView {
@@ -73,6 +83,8 @@ impl VideoView {
             stats: Stats::default(),
             crop: None,
             aspect: None,
+            subtitle: None,
+            display: Rc::default(),
         }
     }
 
@@ -144,6 +156,29 @@ impl VideoView {
         stats.convert_max = stats.convert_max.max(spent);
         Ok(())
     }
+
+    /// Takes the subtitle showing now from the player, as a GPUI image (made again only when it changed; the one
+    /// it replaces is freed from GPUI's atlas).
+    fn update_subtitle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = self.player.subtitle(self.display.get());
+        let same = match (&wanted, &self.subtitle) {
+            (Some(new), Some((old, _))) => Arc::ptr_eq(&new.bgra, &old.bgra) && new == old,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        let image = wanted.and_then(|sub| {
+            let frame =
+                ImageFrame::from_bgra(sub.width, sub.height, sub.bgra.to_vec(), Duration::ZERO)
+                    .ok()?;
+            Some((sub, Arc::new(RenderImage::from_frames([frame]))))
+        });
+        if let Some((_, old)) = std::mem::replace(&mut self.subtitle, image) {
+            cx.drop_image(old, Some(window));
+        }
+    }
 }
 
 impl Render for VideoView {
@@ -163,6 +198,7 @@ impl Render for VideoView {
         if let Some(old) = replaced {
             cx.drop_image(old, Some(window));
         }
+        self.update_subtitle(window, cx);
         let state = self.player.state();
         if matches!(state, State::Opening | State::Playing | State::Buffering)
             || (self.awaiting_frame && state == State::Paused)
@@ -173,6 +209,8 @@ impl Render for VideoView {
         // shortcut: canvas + paint_surface because the fork exports `surface()` on macOS only (gpui.rs:179),
         // until that export is fixed there.
         let frame = self.frame.clone();
+        let subtitle = self.subtitle.clone();
+        let display = Rc::clone(&self.display);
         let (crop, aspect) = (self.crop, self.aspect);
         div().size_full().bg(gpui::black()).child(
             canvas(
@@ -204,10 +242,40 @@ impl Render for VideoView {
                             );
                         }
                     }
+                    // Subtitles are drawn for the size the picture is shown at; the next repaint uses it.
+                    let scale = window.scale_factor();
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "on-screen sizes, rounded, far below u32::MAX and never negative"
+                    )]
+                    let device = |p: Pixels| (f32::from(p) * scale).round().max(0.0) as u32;
+                    display.set((device(shown.size.width), device(shown.size.height)));
+                    if let Some((placed, image)) = subtitle {
+                        let bounds = place(shown, &placed);
+                        // As for frames: skipped if the atlas can't take it.
+                        let _ =
+                            window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
+                    }
                 },
             )
             .size_full(),
         )
+    }
+}
+
+/// Where a subtitle image goes: its place in its canvas, scaled onto the area the picture is shown in.
+fn place(shown: Bounds<Pixels>, image: &SubtitleImage) -> Bounds<Pixels> {
+    #[allow(clippy::cast_precision_loss, reason = "picture sizes are exact in f32")]
+    let f = |v: u32| v as f32;
+    let sx = f32::from(shown.size.width) / f(image.canvas.0.max(1));
+    let sy = f32::from(shown.size.height) / f(image.canvas.1.max(1));
+    Bounds {
+        origin: point(
+            shown.origin.x + px(f(image.x) * sx),
+            shown.origin.y + px(f(image.y) * sy),
+        ),
+        size: size(px(f(image.width) * sx), px(f(image.height) * sy)),
     }
 }
 

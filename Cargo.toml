@@ -18,6 +18,15 @@ thiserror = "2"
 # Screenshots as PNG (VideoFrame::save_png). Already built into every gpui-video build through gpui (resvg,
 # tiny-skia); pure Rust, MIT/Apache-2.0.
 png = "0.18"
+# Subtitles: our own demux-only open of the source and FFmpeg's subtitle decoders (text formats to ASS, bitmap
+# formats to images). The same ffmpeg-next lumina builds on (same version and FFmpeg libraries, already compiled
+# in); WTFPL, FFmpeg itself LGPL/GPL. Features as lumina enables them, so one build serves both.
+ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
+
+[build-dependencies]
+# Finds libass (subtitle rendering, linked by src/ass.rs) through pkg-config. Already a build dependency of
+# ffmpeg-sys-next; MIT/Apache-2.0.
+pkg-config = "0.3"
 
 [dev-dependencies]
 # Opens a real window for examples/play.rs: the platform backend (X11 and Wayland on Linux).
@@ -29,7 +38,9 @@ gpui_renderer_wgpu = { git = "https://github.com/cinevale/gpui", rev = "24f409c8
 
 # The AGENTS.md section 4 lint floor; allow a lint only per item, with a reason.
 [lints.rust]
-unsafe_code = "forbid"
+# Denied crate-wide and forbidden (#![forbid]) in every module except the FFI ones (src/ass.rs, src/ff.rs), which
+# allow it with a SAFETY comment per block; `forbid` here couldn't be lifted for them.
+unsafe_code = "deny"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

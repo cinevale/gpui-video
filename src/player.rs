@@ -3,6 +3,8 @@
 //! Pull model: the owner calls [`Player::poll`] every repaint; it finishes opening, applies the start/end range,
 //! and hands out a frame when a new one is due (lumina's scheduler keeps audio as the master clock).
 
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +19,7 @@ use lumina_video_core::video::{VideoFrame as LuminaFrame, VideoState};
 pub use lumina_video_core::media_info::AudioTrack;
 
 use crate::convert::{Colour, ConvertError, VideoFrame};
+use crate::subtitles::{SubtitleError, SubtitleImage, SubtitleTrack, Subtitles};
 
 /// Lowest and highest playback speed lumina accepts.
 pub const SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.25..=4.0;
@@ -51,6 +54,9 @@ pub enum PlayerError {
     /// No audio track with that index.
     #[error("no audio track {0}")]
     NoSuchTrack(u32),
+    /// A subtitle track or file couldn't be used.
+    #[error(transparent)]
+    Subtitle(#[from] SubtitleError),
     /// A frame couldn't be handed to the renderer.
     #[error(transparent)]
     Frame(#[from] ConvertError),
@@ -76,13 +82,18 @@ pub enum State {
 /// A media player: open a source, control playback, pull frames.
 ///
 /// Threads: lumina's init, decode and audio threads belong to `core`, whose `Drop` stops and joins them; the
-/// colour probe thread belongs to `probe` and is cancelled and joined in our `Drop`.
+/// probe thread belongs to `probe` and is cancelled and joined in our `Drop`; the subtitle reader belongs to
+/// `subtitles` (stopped and joined when it's dropped).
 pub struct Player {
     core: CorePlayer,
-    // Reads the stream's colour tags off the UI thread; cancelled by `probe_cancel`, joined in Drop.
-    probe: Option<JoinHandle<Option<ColourInfo>>>,
+    // The URL lumina plays, for our own second opens (subtitles).
+    url: String,
+    // Reads the stream's colour tags and subtitle tracks off the UI thread; cancelled by `probe_cancel`, joined in
+    // Drop.
+    probe: Option<JoinHandle<Probe>>,
     probe_cancel: Arc<AtomicBool>,
     colour: Option<Colour>,
+    subtitles: Subtitles,
     start: Option<Duration>,
     end: Option<Duration>,
     // Asked before lumina had a decoder to act on; applied once it has one.
@@ -123,19 +134,28 @@ impl Player {
         core.init_decoder();
         let probe_cancel = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&probe_cancel);
+        let (probe_url, file) = (
+            url.clone(),
+            match source {
+                Source::Path(path) => Some(path.clone()),
+                Source::Url(_) => None,
+            },
+        );
         // shortcut: the colour tags come from a second, demux-only open, until lumina hands colour out with frames.
         // The decoder that knows them (MediaVideoDecoder::colour, media_decoder.rs:539) is opened and owned inside
         // CorePlayer's init thread (player.rs:369-376); opening it ourselves and passing it to with_decoder
         // (player.rs:230) leaves audio_thread None (:263), which play/pause/seek/tracks/speed drive (:593-1017).
         let probe = std::thread::Builder::new()
-            .name("gpui-video colour probe".into())
-            .spawn(move || probe_colour(&url, cancel))
+            .name("gpui-video probe".into())
+            .spawn(move || probe(&probe_url, file.as_deref(), cancel))
             .ok();
         Ok(Self {
             core,
+            url,
             probe,
             probe_cancel,
             colour: None,
+            subtitles: Subtitles::new(),
             start: start.filter(|s| !s.is_zero()),
             end,
             pending_play: false,
@@ -173,6 +193,7 @@ impl Player {
         {
             return Ok(None);
         }
+        self.finish_probe();
         self.core.sync_metadata_from_decode_thread();
         let frame = loop {
             let Some(frame) = self.held.take().or_else(|| self.core.poll_new_frame()) else {
@@ -246,6 +267,7 @@ impl Player {
         if let Some(position) = self.pending_seek.take() {
             self.core.seek(position);
             self.seek_target = Some(position);
+            self.subtitles.seek(position);
             self.shown = Some(position);
         }
         if std::mem::take(&mut self.pending_play) {
@@ -256,18 +278,30 @@ impl Player {
         }
     }
 
+    /// Takes the probe's results once it's done: the stream's colour, and the subtitle tracks (one of which may be
+    /// shown at once, as mpv would pick it).
+    fn finish_probe(&mut self) {
+        if !self.probe.as_ref().is_some_and(JoinHandle::is_finished) {
+            return;
+        }
+        let height = self.core.dimensions().map_or(0, |(_, h)| h);
+        // A probe that panicked found nothing: the colour is guessed and no track is listed.
+        let probe = self
+            .probe
+            .take()
+            .and_then(|probe| probe.join().ok())
+            .unwrap_or_default();
+        self.colour = Some(probe.colour.map_or(Colour::guess(height), |info| {
+            Colour::from_lumina(&info, height)
+        }));
+        if let Some(id) = self.subtitles.found(probe.subtitles, probe.beside) {
+            // A track that can't be read leaves subtitles off, with the reason in subtitle_error().
+            let _ = self.select_subtitle_track(Some(id));
+        }
+    }
+
     /// The stream's colour once probed; until then (or if untagged), the usual guess for its height.
     fn colour(&mut self) -> Colour {
-        if self.colour.is_none() && self.probe.as_ref().is_some_and(JoinHandle::is_finished) {
-            let height = self.core.dimensions().map_or(0, |(_, h)| h);
-            let info = self
-                .probe
-                .take()
-                .and_then(|probe| probe.join().ok().flatten());
-            self.colour = Some(info.map_or(Colour::guess(height), |info| {
-                Colour::from_lumina(&info, height)
-            }));
-        }
         self.colour
             .unwrap_or_else(|| Colour::guess(self.core.dimensions().map_or(0, |(_, h)| h)))
     }
@@ -317,6 +351,7 @@ impl Player {
         self.core.seek(position);
         self.seek_target = Some(position);
         self.shown = Some(position);
+        self.subtitles.seek(position);
     }
 
     /// Sets the playback speed.
@@ -436,6 +471,57 @@ impl Player {
         self.core.select_audio_track(index);
         Ok(())
     }
+
+    /// The subtitle tracks: the source's own, then files beside it with its name (found once it's open), then
+    /// files added with [`Player::add_subtitle`].
+    #[must_use]
+    pub fn subtitle_tracks(&self) -> Vec<SubtitleTrack> {
+        self.subtitles.tracks()
+    }
+
+    /// The subtitle track shown, by [`SubtitleTrack::id`]; `None` when subtitles are off.
+    #[must_use]
+    pub fn selected_subtitle_track(&self) -> Option<u32> {
+        self.subtitles.selected()
+    }
+
+    /// Shows subtitle track `id`, or none (mpv's `sid`, `no` for off). Opening first starts a thread that reads
+    /// the track from the current position.
+    ///
+    /// # Errors
+    /// [`PlayerError::Subtitle`] if there's no such track or its reader can't start.
+    pub fn select_subtitle_track(&mut self, id: Option<u32>) -> Result<(), PlayerError> {
+        Ok(self.subtitles.select(id, &self.url, self.position())?)
+    }
+
+    /// Adds a subtitle file (SRT, ASS/SSA, `WebVTT`, PGS `.sup`...) as a track and shows it (mpv's `sub-add` with
+    /// `select`), returning its id.
+    ///
+    /// # Errors
+    /// [`PlayerError::Subtitle`] if the file isn't there, isn't a file, or is larger than 64 MiB. A file that
+    /// turns out not to be subtitles shows up in [`Player::subtitle_error`].
+    pub fn add_subtitle(&mut self, path: &Path) -> Result<u32, PlayerError> {
+        let id = self.subtitles.add(path)?;
+        self.select_subtitle_track(Some(id))?;
+        Ok(id)
+    }
+
+    /// Why the subtitle track shown couldn't be read, if it couldn't.
+    #[must_use]
+    pub fn subtitle_error(&self) -> Option<SubtitleError> {
+        self.subtitles.error()
+    }
+
+    /// The subtitle showing at the current position, drawn for a video area of `display` pixels (the size it's
+    /// shown at on screen, so text is sharp); `None` when nothing shows. Call on every repaint, after
+    /// [`Player::poll`]; an unchanged subtitle comes back with the same pixels.
+    pub fn subtitle(&mut self, display: (u32, u32)) -> Option<SubtitleImage> {
+        if display.0 == 0 || display.1 == 0 {
+            return None;
+        }
+        let video = self.dimensions().unwrap_or(display);
+        self.subtitles.image(self.position(), display, video)
+    }
 }
 
 impl Drop for Player {
@@ -481,12 +567,34 @@ fn source_url(source: &Source) -> Result<String, PlayerError> {
     }
 }
 
-/// The video stream's colour tags, read from the container without starting a decoder.
-fn probe_colour(url: &str, cancel: Arc<AtomicBool>) -> Option<ColourInfo> {
-    let providers = default_providers()?;
-    let demuxer = providers.demuxer.open_cancellable(url, cancel).ok()?;
-    let stream = demuxer.info().best(StreamKind::Video)?;
-    lumina_video_core::ffmpeg_media::stream_colour(stream)
+/// What the probe thread finds.
+#[derive(Default)]
+struct Probe {
+    colour: Option<ColourInfo>,
+    subtitles: Vec<(SubtitleTrack, usize)>,
+    beside: Vec<PathBuf>,
+}
+
+/// The video stream's colour tags and the subtitle tracks, read from the container without starting a decoder,
+/// and the subtitle files beside a local `file`.
+fn probe(url: &str, file: Option<&Path>, cancel: Arc<AtomicBool>) -> Probe {
+    let beside = file.map_or_else(Vec::new, crate::subtitles::beside);
+    let Some(demuxer) =
+        default_providers().and_then(|p| p.demuxer.open_cancellable(url, cancel).ok())
+    else {
+        return Probe {
+            beside,
+            ..Probe::default()
+        };
+    };
+    let info = demuxer.info();
+    Probe {
+        colour: info
+            .best(StreamKind::Video)
+            .and_then(lumina_video_core::ffmpeg_media::stream_colour),
+        subtitles: crate::subtitles::embedded_tracks(info),
+        beside,
+    }
 }
 
 #[cfg(test)]

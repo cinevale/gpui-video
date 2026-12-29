@@ -1,7 +1,8 @@
 //! Plays a video file in a GPUI window: space or a click plays and pauses.
 //!
 //! ```sh
-//! cargo run --release --example play -- path/to/video.mp4 [--quit-after SECONDS] [--mute] [--crop W:H] [--aspect W:H]
+//! cargo run --release --example play -- path/to/video.mp4 [--quit-after SECONDS] [--mute] [--crop W:H]
+//!     [--aspect W:H] [--sub FILE]... [--seek SECONDS]
 //! ```
 //!
 //! With `--quit-after`, it plays from the start, quits after that long and prints what it measured (time to the
@@ -94,12 +95,14 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let Some(path) = args.next() else {
         eprintln!(
-            "usage: play <video file> [--quit-after SECONDS] [--mute] [--crop W:H] [--aspect W:H]"
+            "usage: play <video file> [--quit-after SECONDS] [--mute] [--crop W:H] [--aspect W:H] \
+             [--sub FILE]... [--seek SECONDS]"
         );
         std::process::exit(2);
     };
     let (mut quit_after, mut mute) = (None, false);
     let (mut crop, mut aspect) = (None, None);
+    let (mut subtitles, mut seek) = (Vec::new(), None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--quit-after" => {
@@ -112,6 +115,13 @@ fn main() {
             "--mute" => mute = true,
             "--crop" => crop = args.next().as_deref().and_then(shape),
             "--aspect" => aspect = args.next().as_deref().and_then(shape),
+            "--sub" => subtitles.extend(args.next()),
+            "--seek" => {
+                seek = args
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .and_then(|secs| Duration::try_from_secs_f64(secs).ok());
+            }
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -120,7 +130,7 @@ fn main() {
     }
 
     let opened = Instant::now();
-    let mut player = match Player::open(&Source::Path(path.into()), None, None) {
+    let mut player = match Player::open(&Source::Path(path.into()), seek, None) {
         Ok(player) => player,
         Err(e) => {
             eprintln!("can't open: {e}");
@@ -128,6 +138,11 @@ fn main() {
         }
     };
     player.set_muted(mute);
+    for file in subtitles {
+        if let Err(e) = player.add_subtitle(std::path::Path::new(&file)) {
+            eprintln!("{file}: {e}");
+        }
+    }
     if quit_after.is_some() {
         player.play();
     }

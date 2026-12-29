@@ -1721,10 +1721,12 @@ dependencies = [
 name = "gpui-video"
 version = "0.1.0"
 dependencies = [
+ "ffmpeg-next",
  "gpui",
  "gpui_platform",
  "gpui_renderer_wgpu",
  "lumina-video-core",
+ "pkg-config",
  "png",
  "thiserror 2.0.27",
 ]
