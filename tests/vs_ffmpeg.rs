@@ -1,6 +1,6 @@
 //! Our frames against `FFmpeg`'s own conversion of the same frame (skipped without the media or ffmpeg):
-//! - the NV12 planes handed to GPUI: bit-exact for 8-bit sources; 10-bit sources rounded to 8 bits, within one code
-//!   value of `FFmpeg`'s own 10-to-8-bit conversion;
+//! - the planes handed to GPUI, bit-exact: NV12 for 8-bit sources against `FFmpeg`'s `nv12`, P010 for 10-bit ones
+//!   against its `p010le`;
 //! - what GPUI's wgpu renderer draws from them (offscreen, at the frame's own size), against `FFmpeg`'s YUV→RGB with
 //!   the same matrix and range (swscale, bilinear chroma). The GPU's texture sampler and swscale upsample chroma
 //!   differently (siting, filter precision), so sharp colour edges differ by several levels; the bounds are on
@@ -54,14 +54,15 @@ fn diff_stats(ours: &[u8], theirs: &[u8], stride: usize, channel: usize) -> (u8,
     (byte(max), mean, byte(p999))
 }
 
-/// The first frame of `name` as lumina decodes it, repacked to NV12 by us and by `FFmpeg`, then drawn by the wgpu
-/// renderer and converted to BGRA by `FFmpeg`. Returns false when skipped.
+/// The first frame of `name` as lumina decodes it, repacked to NV12 or P010 by us and by `FFmpeg`, then drawn by the
+/// wgpu renderer and converted to BGRA by `FFmpeg`. Returns false when skipped.
 fn compare(name: &str, ten_bit: bool) -> bool {
     let Some(path) = media(name) else {
         return false;
     };
     let path = path.to_str().expect("UTF-8 media path").to_owned();
-    let Some(theirs_nv12) = run_tool(
+    let packing = if ten_bit { "p010le" } else { "nv12" };
+    let Some(theirs_planes) = run_tool(
         "ffmpeg",
         &[
             "-v",
@@ -75,7 +76,7 @@ fn compare(name: &str, ten_bit: bool) -> bool {
             "-f",
             "rawvideo",
             "-pix_fmt",
-            "nv12",
+            packing,
             "-",
         ],
     ) else {
@@ -100,15 +101,16 @@ fn compare(name: &str, ten_bit: bool) -> bool {
     let VideoImage::Cpu(planes) = &surface.image else {
         unreachable!("software decoding gives CPU frames")
     };
-    let ours_nv12 = [&planes.y()[..], &planes.cb_cr()[..]].concat();
-    assert_eq!(ours_nv12.len(), theirs_nv12.len(), "{name}: NV12 sizes");
-    let (max, mean, _) = diff_stats(&ours_nv12, &theirs_nv12, 1, 0);
-    eprintln!("NV12 {name}: max {max}, mean {mean:.4}");
-    // 8-bit: a repack, so identical. 10-bit: both round 10 to 8 bits; FFmpeg's ties may differ by one.
-    assert!(
-        max <= u8::from(ten_bit),
-        "{name}: NV12 differs from FFmpeg's by {max}"
+    let ours_planes = [&planes.y()[..], &planes.cb_cr()[..]].concat();
+    assert_eq!(
+        ours_planes.len(),
+        theirs_planes.len(),
+        "{name}: {packing} sizes"
     );
+    // A repack, so identical (compared byte by byte).
+    let (max, mean, _) = diff_stats(&ours_planes, &theirs_planes, 1, 0);
+    eprintln!("{packing} {name}: max {max}, mean {mean:.4}");
+    assert_eq!(max, 0, "{name}: {packing} differs from FFmpeg's by {max}");
 
     let matrix = match frame.colour.matrix {
         Matrix::Bt601 => "bt601",

@@ -34,7 +34,7 @@ pub struct Stats {
     pub first_pts: Option<Duration>,
     /// The latest frame's timestamp.
     pub last_pts: Option<Duration>,
-    /// Time spent repacking frames into NV12 surfaces, in total.
+    /// Time spent repacking frames into surfaces, in total.
     pub convert_total: Duration,
     /// The slowest frame's repack.
     pub convert_max: Duration,
