@@ -6,8 +6,8 @@
 //! renderer draws (NV12 for 8-bit, P010 for 10-bit), tagged with the colour from [`Colour`]. The RGBA frames lumina
 //! makes of other formats go to GPUI's image path instead, as BGRA ([`VideoFrame::to_bgra`]).
 //!
-//! Not passed to the renderer yet: the transfer (PQ and HLG frames show their code values as SDR, looking washed
-//! out), the primaries (BT.2020 shows as BT.709, undersaturated), and HDR metadata.
+//! The renderer tone maps PQ and HLG to SDR itself. What `VideoSurface` can't carry: Display P3 primaries (drawn as
+//! BT.709), BT.2020 constant luminance (drawn as non-constant), and HDR metadata (it assumes a 1000-nit peak).
 
 #![forbid(unsafe_code)]
 
@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    CpuFormat, CpuPlanes, DevicePixels, VideoColor, VideoImage, VideoSurface, YCbCrMatrix,
-    YCbCrRange,
+    ColorPrimaries, CpuFormat, CpuPlanes, DevicePixels, TransferFunction, VideoColor, VideoImage,
+    VideoSurface, YCbCrMatrix, YCbCrRange,
 };
 use lumina_video_core::colour::{self, ColourInfo};
 use lumina_video_core::video::{DecodedFrame, VideoFrame as LuminaFrame};
@@ -146,8 +146,8 @@ impl Colour {
         }
     }
 
-    /// The part of the colour passed to GPUI's renderer: matrix and range. Transfer and primaries go as SDR BT.709
-    /// for now; BT.2020 constant luminance is drawn as non-constant.
+    /// The colour as GPUI's renderer takes it: BT.601 primaries go as BT.709 (close enough to draw as is) and so
+    /// does Display P3 (undersaturated); BT.2020 constant luminance as non-constant.
     #[must_use]
     pub fn video_color(&self) -> VideoColor {
         VideoColor {
@@ -160,7 +160,15 @@ impl Colour {
                 Range::Limited => YCbCrRange::Limited,
                 Range::Full => YCbCrRange::Full,
             },
-            ..VideoColor::BT709
+            primaries: match self.primaries {
+                Primaries::Bt2020 => ColorPrimaries::Bt2020,
+                Primaries::Bt601 | Primaries::Bt709 | Primaries::DisplayP3 => ColorPrimaries::Bt709,
+            },
+            transfer: match self.transfer {
+                Transfer::Sdr => TransferFunction::Sdr,
+                Transfer::Pq => TransferFunction::Pq,
+                Transfer::Hlg => TransferFunction::Hlg,
+            },
         }
     }
 }
@@ -733,8 +741,17 @@ mod tests {
             VideoColor {
                 matrix: YCbCrMatrix::Bt2020Ncl,
                 range: YCbCrRange::Full,
-                ..VideoColor::BT709
+                primaries: ColorPrimaries::Bt2020,
+                transfer: TransferFunction::Pq,
             }
+        );
+        let hlg = ColourInfo {
+            transfer: colour::Transfer::Hlg,
+            ..hdr
+        };
+        assert_eq!(
+            Colour::from_lumina(&hlg, 1080).video_color().transfer,
+            TransferFunction::Hlg
         );
         assert_eq!(
             Colour::guess(480).video_color(),

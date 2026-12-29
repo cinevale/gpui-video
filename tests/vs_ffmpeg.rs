@@ -4,7 +4,11 @@
 //! - what GPUI's wgpu renderer draws from them (offscreen, at the frame's own size), against `FFmpeg`'s YUV→RGB with
 //!   the same matrix and range (swscale, bilinear chroma). The GPU's texture sampler and swscale upsample chroma
 //!   differently (siting, filter precision), so sharp colour edges differ by several levels; the bounds are on
-//!   the mean (which a wrong matrix or range moves) and the 99.9th percentile.
+//!   the mean (which a wrong matrix or range moves) and the 99.9th percentile. PQ and HLG frames are tone mapped by
+//!   the renderer, so their reference is light from `FFmpeg` (zimg) put through the renderer's documented tone map
+//!   here (ITU-R BT.2390, 203-nit SDR white, 1000-nit peak, scaled by the brightest channel): PQ as zimg's linear
+//!   BT.709; HLG as zimg's non-linear BT.2020 RGB with the BT.2100 OOTF (1000 nits, gamma 1.2) applied here, because
+//!   zimg's own HLG linearization comes out more saturated than BT.2100's (a mean of 6.5 levels on B).
 
 // The offscreen wgpu renderer is a Linux dev-dependency (it needs a Vulkan or GL adapter).
 #![cfg(target_os = "linux")]
@@ -17,7 +21,7 @@ use common::{
     AV1, H264, HEVC, HEVC_10BIT, HLG, PQ, SD_BT601, VP9, media, open_muted, poll_until, run_tool,
 };
 use gpui::VideoImage;
-use gpui_video::convert::Matrix;
+use gpui_video::convert::{Matrix, Transfer};
 
 /// Per-channel absolute differences: (max, mean, 99.9th percentile).
 fn diff_stats(ours: &[u8], theirs: &[u8], stride: usize, channel: usize) -> (u8, f64, u8) {
@@ -117,26 +121,31 @@ fn compare(name: &str, ten_bit: bool) -> bool {
         Matrix::Bt709 => "bt709",
         Matrix::Bt2020 => "bt2020",
     };
-    let Some(theirs_bgra) = run_tool(
-        "ffmpeg",
-        &[
-            "-v",
-            "error",
-            "-i",
-            &path,
-            "-frames:v",
-            "1",
-            "-vf",
-            &format!(
-                "scale=in_color_matrix={matrix}:in_range=tv:out_range=pc:flags=bilinear+accurate_rnd+full_chroma_int+bitexact"
-            ),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgra",
-            "-",
-        ],
-    ) else {
+    let theirs_bgra = if frame.colour.transfer == Transfer::Sdr {
+        run_tool(
+            "ffmpeg",
+            &[
+                "-v",
+                "error",
+                "-i",
+                &path,
+                "-frames:v",
+                "1",
+                "-vf",
+                &format!(
+                    "scale=in_color_matrix={matrix}:in_range=tv:out_range=pc:flags=bilinear+accurate_rnd+full_chroma_int+bitexact"
+                ),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgra",
+                "-",
+            ],
+        )
+    } else {
+        tone_mapped_reference(&path, frame.colour.transfer)
+    };
+    let Some(theirs_bgra) = theirs_bgra else {
         return false;
     };
     let Some(ours_bgra) = draw(surface, frame.width, frame.height) else {
@@ -153,6 +162,119 @@ fn compare(name: &str, ten_bit: bool) -> bool {
         assert!(p999 <= 24, "{name} {label}: 99.9th percentile {p999}");
     }
     true
+}
+
+/// The first frame of a PQ or HLG file as BT.709 light (chroma upsampled bilinearly by zimg), tone mapped to SDR as
+/// the renderer documents it; BGRA bytes.
+#[allow(
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    reason = "the standards' names (r, g, b, and HLG's a, b, c), kept together as one reference"
+)]
+fn tone_mapped_reference(path: &str, transfer: Transfer) -> Option<Vec<u8>> {
+    const WHITE: f64 = 203.0;
+    const PEAK: f64 = 1000.0;
+    let (m1, m2, c1, c2, c3) = (
+        0.159_301_757_812_5,
+        78.843_75,
+        0.835_937_5,
+        18.851_562_5,
+        18.6875,
+    );
+    let to_pq = |nits: f64| {
+        let y = (nits / 10000.0).clamp(0.0, 1.0).powf(m1);
+        ((c1 + c2 * y) / (1.0 + c3 * y)).powf(m2)
+    };
+    let from_pq = |e: f64| {
+        let p = e.max(0.0).powf(1.0 / m2);
+        10000.0 * ((p - c1).max(0.0) / (c2 - c3 * p)).powf(1.0 / m1)
+    };
+    // BT.2390 EETF (section 5.4.1), from [0, PEAK] onto [0, WHITE], in PQ space.
+    let eetf = |nits: f64| {
+        let source = to_pq(PEAK);
+        let e = (to_pq(nits) / source).min(1.0);
+        let max_lum = to_pq(WHITE) / source;
+        let knee = 1.5 * max_lum - 0.5;
+        let e = if e > knee {
+            let t = (e - knee) / (1.0 - knee);
+            (2.0 * t.powi(3) - 3.0 * t * t + 1.0) * knee
+                + (t.powi(3) - 2.0 * t * t + t) * (1.0 - knee)
+                + (-2.0 * t.powi(3) + 3.0 * t * t) * max_lum
+        } else {
+            e
+        };
+        from_pq(e * source)
+    };
+    // HLG: BT.2100's inverse OETF, then its OOTF for a 1000-nit display, then BT.2020 to BT.709; nits.
+    let hlg = |rgb: [f64; 3]| {
+        let (a, b, c) = (0.178_832_77, 0.284_668_92, 0.559_910_73);
+        let scene = rgb.map(|e: f64| {
+            let e = e.max(0.0);
+            if e <= 0.5 {
+                e * e / 3.0
+            } else {
+                (((e - c) / a).exp() + b) / 12.0
+            }
+        });
+        let luminance = 0.2627 * scene[0] + 0.6780 * scene[1] + 0.0593 * scene[2];
+        let [r, g, b] = scene.map(|s| PEAK * luminance.max(1e-6).powf(0.2) * s);
+        [
+            1.6605 * r - 0.5876 * g - 0.0728 * b,
+            -0.1246 * r + 1.1329 * g - 0.0083 * b,
+            -0.0182 * r - 0.1006 * g + 1.1187 * b,
+        ]
+    };
+    let filter = if transfer == Transfer::Hlg {
+        "zscale=f=bilinear,format=gbrpf32le"
+    } else {
+        "zscale=t=linear:p=bt709:npl=203:f=bilinear,format=gbrpf32le"
+    };
+    let raw = run_tool(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-i",
+            path,
+            "-frames:v",
+            "1",
+            "-vf",
+            filter,
+            "-f",
+            "rawvideo",
+            "-",
+        ],
+    )?;
+    let samples: Vec<f64> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f64::from(f32::from_le_bytes(b)))
+        .collect();
+    let plane = samples.len() / 3;
+    let (g, rest) = samples.split_at(plane);
+    let (b, r) = rest.split_at(plane);
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "rounded and clamped to 0..=255 first"
+    )]
+    let byte = |v: f64| (v.clamp(0.0, 1.0).powf(1.0 / 2.4) * 255.0).round() as u8;
+    let mut bgra = Vec::with_capacity(plane * 4);
+    for i in 0..plane {
+        let rgb = [r[i], g[i], b[i]];
+        let nits = if transfer == Transfer::Hlg {
+            hlg(rgb)
+        } else {
+            rgb.map(|v| v * WHITE)
+        }
+        .map(|n| n.max(0.0));
+        let peak = nits[0].max(nits[1]).max(nits[2]);
+        let scale = if peak > 0.0 { eetf(peak) / peak } else { 0.0 };
+        let [r, g, b] = nits.map(|n| n * scale / WHITE);
+        bgra.extend([byte(b), byte(g), byte(r), 255]);
+    }
+    Some(bgra)
 }
 
 /// Draws `surface` with GPUI's wgpu renderer, offscreen at its own size; BGRA bytes, or `None` without a GPU.
@@ -224,13 +346,12 @@ fn ten_bit_matches_ffmpeg() {
     compare(HEVC_10BIT, true);
 }
 
-// PQ and HLG are drawn as their code values until the renderer handles the transfer: compared as such.
 #[test]
-fn pq_code_values_match_ffmpeg() {
+fn pq_tone_mapped_matches_ffmpeg() {
     compare(PQ, true);
 }
 
 #[test]
-fn hlg_code_values_match_ffmpeg() {
+fn hlg_tone_mapped_matches_ffmpeg() {
     compare(HLG, true);
 }
