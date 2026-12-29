@@ -36,6 +36,9 @@ pub enum Source {
     Path(PathBuf),
     /// An `http`, `https` or `file` URL (HLS playlists and IPTV streams included).
     Url(String),
+    /// A file of a torrent, played while it downloads (pieces at the play position are fetched first).
+    #[cfg(feature = "torrents")]
+    Torrent(crate::torrent::TorrentFile),
 }
 
 impl From<&Path> for Source {
@@ -68,6 +71,10 @@ pub enum PlayerError {
     /// A frame couldn't be handed to the renderer.
     #[error(transparent)]
     Frame(#[from] ConvertError),
+    /// A torrent file couldn't be served to the decoder (no metadata yet, no such file, no socket).
+    #[cfg(feature = "torrents")]
+    #[error("can't play the torrent: {0}")]
+    Torrent(String),
 }
 
 /// Where playback stands.
@@ -92,11 +99,14 @@ pub enum State {
 /// Threads: lumina's init, decode and audio threads belong to `core`, whose `Drop` stops and joins them; the
 /// probe thread belongs to `probe` and is cancelled and joined in our `Drop`; the subtitle reader belongs to
 /// `subtitles` (stopped and joined when it's dropped), a recording's writer to `recording` (finished and joined
-/// when it stops or is dropped).
+/// when it stops or is dropped), a torrent's loopback server to `server` (stopped first in our `Drop`, so every
+/// reader waiting on it returns).
 pub struct Player {
     core: CorePlayer,
     // The URL lumina plays, for our own second opens (subtitles).
     url: String,
+    #[cfg(feature = "torrents")]
+    server: Option<crate::torrent::Server>,
     // Reads the stream's colour tags and subtitle tracks off the UI thread; cancelled by `probe_cancel`, joined in
     // Drop.
     probe: Option<JoinHandle<Probe>>,
@@ -143,15 +153,25 @@ impl Player {
             return Err(PlayerError::InvalidRange);
         }
         let url = source_url(source)?;
+        #[cfg(feature = "torrents")]
+        let (server, url) = match source {
+            Source::Torrent(file) => {
+                let server = crate::torrent::Server::start(file).map_err(PlayerError::Torrent)?;
+                let url = server.url().to_owned();
+                (Some(server), url)
+            }
+            _ => (None, url),
+        };
         let mut core = CorePlayer::new(url.clone());
         core.init_decoder();
         let probe_cancel = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&probe_cancel);
         let (probe_url, file) = (
             url.clone(),
-            match source {
-                Source::Path(path) => Some(path.clone()),
-                Source::Url(_) => None,
+            if let Source::Path(path) = source {
+                Some(path.clone())
+            } else {
+                None
             },
         );
         // shortcut: the colour tags come from a second, demux-only open, until lumina hands colour out with frames.
@@ -165,6 +185,8 @@ impl Player {
         Ok(Self {
             core,
             url,
+            #[cfg(feature = "torrents")]
+            server,
             probe,
             probe_cancel,
             colour: None,
@@ -217,7 +239,9 @@ impl Player {
             let Some(frame) = self.held.take().or_else(|| self.core.poll_new_frame()) else {
                 if self.core.is_eos() && self.core.is_queue_empty() {
                     self.ended = true;
-                } else if self.core.is_queue_empty() {
+                } else {
+                    // Queued frames can wait too: with sound, lumina holds them until the audio clock (stopped
+                    // while its data is missing) reaches them. A frame every <= STALL resets this.
                     self.starved.get_or_insert_with(Instant::now);
                 }
                 return Ok(None);
@@ -592,6 +616,10 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
+        // First: readers blocked on a piece that isn't there (lumina's, the probe's) get an error now, so the
+        // joins below don't wait out FFmpeg's 15 s read timeout.
+        #[cfg(feature = "torrents")]
+        drop(self.server.take());
         self.probe_cancel.store(true, Ordering::Release);
         if let Some(probe) = self.probe.take() {
             // A probe that panicked has nothing to clean up; its colour is simply not used.
@@ -630,6 +658,9 @@ fn source_url(source: &Source) -> Result<String, PlayerError> {
                 )),
             }
         }
+        // Served by our loopback server instead (Player::open); this placeholder is never opened.
+        #[cfg(feature = "torrents")]
+        Source::Torrent(_) => Ok(String::new()),
     }
 }
 
