@@ -77,7 +77,7 @@ fn report(video: &VideoView, opened: Instant, played_for: Duration) {
     }
     if stats.frames > 0 {
         println!(
-            "NV12 repack: mean {:.2?}, max {:.2?} per frame; longest gap between drawn frames {:.1?}",
+            "repack: mean {:.2?}, max {:.2?} per frame; longest gap between drawn frames {:.1?}",
             stats.convert_total / u32::try_from(stats.frames).unwrap_or(u32::MAX),
             stats.convert_max,
             stats.max_frame_gap

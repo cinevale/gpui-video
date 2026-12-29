@@ -34,7 +34,7 @@ pub struct Stats {
     pub first_pts: Option<Duration>,
     /// The latest frame's timestamp.
     pub last_pts: Option<Duration>,
-    /// Time spent repacking frames into NV12 surfaces, in total.
+    /// Time spent repacking frames into surfaces, in total.
     pub convert_total: Duration,
     /// The slowest frame's repack.
     pub convert_max: Duration,
@@ -44,7 +44,7 @@ pub struct Stats {
     pub max_frame_gap: Duration,
 }
 
-/// A player drawn into a GPUI window with `surface()`, scaled to fit with its aspect ratio kept (black bars).
+/// A player drawn into a GPUI window with `paint_surface`, scaled to fit with its aspect ratio kept (black bars).
 ///
 /// Every repaint polls the player; a new frame is repacked once into a [`VideoSurface`] (RGBA frames, which lumina
 /// makes of 4:2:2, 4:4:4, 12-bit and full-range video, into a BGRA image instead) and kept, so a repaint
@@ -206,8 +206,9 @@ impl Render for VideoView {
             window.request_animation_frame();
         }
 
-        // shortcut: canvas + paint_surface because the fork exports `surface()` on macOS only (gpui.rs:179),
-        // until that export is fixed there.
+        // A canvas, not GPUI's `surface()`: that element only fits the frame into its own bounds, while crop draws the
+        // whole frame past the shown rectangle under a content mask, and subtitles and the display size need the
+        // bounds the picture was painted at.
         let frame = self.frame.clone();
         let subtitle = self.subtitle.clone();
         let display = Rc::clone(&self.display);

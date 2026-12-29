@@ -2056,7 +2056,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2118,7 +2118,7 @@ dependencies = [
 [[package]]
 name = "gpui-macros"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -2146,7 +2146,7 @@ dependencies = [
 [[package]]
 name = "gpui_derive_refineable"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2156,7 +2156,7 @@ dependencies = [
 [[package]]
 name = "gpui_http_client"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2172,7 +2172,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -2187,7 +2187,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_apple"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -2218,7 +2218,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_ios"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -2240,7 +2240,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_linux"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -2281,7 +2281,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_macos"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -2321,7 +2321,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_web"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2349,7 +2349,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_windows"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -2379,7 +2379,7 @@ dependencies = [
 [[package]]
 name = "gpui_refineable"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "gpui_derive_refineable",
 ]
@@ -2387,7 +2387,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_d3d11"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "anyhow",
  "etagere",
@@ -2402,7 +2402,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_metal"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -2424,7 +2424,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2451,7 +2451,7 @@ dependencies = [
 [[package]]
 name = "gpui_scheduler"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "async-task 4.8.0 (git+https://github.com/Veykril/async-task?rev=e91a66cfe9fbdbebe189d86a30d7957cececdc71)",
  "futures",
@@ -2464,7 +2464,7 @@ dependencies = [
 [[package]]
 name = "gpui_shared_string"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -2474,7 +2474,7 @@ dependencies = [
 [[package]]
 name = "gpui_sum_tree"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "heapless",
  "rayon",
@@ -2483,7 +2483,7 @@ dependencies = [
 [[package]]
 name = "gpui_util"
 version = "0.3.0"
-source = "git+https://github.com/cinevale/gpui?rev=24f409c8259d729aebbd3c1d3a834ee687e7843c#24f409c8259d729aebbd3c1d3a834ee687e7843c"
+source = "git+https://github.com/cinevale/gpui?rev=b98c5b5b453e43ca18fbcb0531529b905a727f16#b98c5b5b453e43ca18fbcb0531529b905a727f16"
 dependencies = [
  "anyhow",
  "log",

@@ -9,16 +9,16 @@ use common::{
     AV1, H264, HEVC, HEVC_10BIT, HLG, MKV, PQ, SD_BT601, VP9, YUVJ, ffprobe_colour, media,
     open_muted, poll_until, run_tool,
 };
+use gpui::{ColorPrimaries, TransferFunction, VideoColor};
 use gpui_video::convert::PixelFormat;
 
 const OPEN: Duration = Duration::from_secs(20);
 
-/// Plays `name` for a few frames, checks size, format, colour and NV12 conversion, then seeks to 5 s.
-fn plays_and_seeks(name: &str, size: (u32, u32), format: PixelFormat) {
-    let Some(path) = media(name) else { return };
-    let Some(want_colour) = ffprobe_colour(&path) else {
-        return;
-    };
+/// Plays `name` for a few frames, checks size, format, colour and surface conversion, then seeks to 5 s. Returns
+/// the colour the surface carries to GPUI, or `None` when skipped.
+fn plays_and_seeks(name: &str, size: (u32, u32), format: PixelFormat) -> Option<VideoColor> {
+    let path = media(name)?;
+    let want_colour = ffprobe_colour(&path)?;
     let mut player = open_muted(name).expect("present");
     player.play();
     let frames = poll_until(&mut player, OPEN, "10 frames", |_, f| f.len() >= 10);
@@ -67,6 +67,7 @@ fn plays_and_seeks(name: &str, size: (u32, u32), format: PixelFormat) {
         .expect("waited for it")
         .to_surface()
         .expect("converts after a seek");
+    Some(surface.color)
 }
 
 #[test]
@@ -101,12 +102,22 @@ fn hevc_10bit_sdr() {
 
 #[test]
 fn hdr10_pq_4k() {
-    plays_and_seeks(PQ, (3840, 2160), PixelFormat::Yuv420p10);
+    if let Some(color) = plays_and_seeks(PQ, (3840, 2160), PixelFormat::Yuv420p10) {
+        assert_eq!(
+            (color.transfer, color.primaries),
+            (TransferFunction::Pq, ColorPrimaries::Bt2020)
+        );
+    }
 }
 
 #[test]
 fn hlg() {
-    plays_and_seeks(HLG, (1920, 1080), PixelFormat::Yuv420p10);
+    if let Some(color) = plays_and_seeks(HLG, (1920, 1080), PixelFormat::Yuv420p10) {
+        assert_eq!(
+            (color.transfer, color.primaries),
+            (TransferFunction::Hlg, ColorPrimaries::Bt2020)
+        );
+    }
 }
 
 /// Full-range H.264 comes out of lumina as RGBA: it now plays (drawn through GPUI's image path) instead of erroring.

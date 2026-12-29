@@ -2,13 +2,12 @@
 //!
 //! A [`VideoFrame`] is a presentation time, its size and format, the colour it was encoded in, and its pixels as
 //! either CPU planes or a GPU surface (an `IOSurface` on macOS, dmabuf planes on Linux), borrowed from lumina's
-//! decoded frame without a copy. [`VideoFrame::to_surface`] turns CPU frames into the tightly packed 8-bit NV12
-//! planes GPUI's renderer draws, tagged with the matrix and range from [`Colour`]. The RGBA frames lumina makes of
-//! other formats go to GPUI's image path instead, as BGRA ([`VideoFrame::to_bgra`]).
+//! decoded frame without a copy. [`VideoFrame::to_surface`] turns CPU frames into the tightly packed planes GPUI's
+//! renderer draws (NV12 for 8-bit, P010 for 10-bit), tagged with the colour from [`Colour`]. The RGBA frames lumina
+//! makes of other formats go to GPUI's image path instead, as BGRA ([`VideoFrame::to_bgra`]).
 //!
-//! What `VideoSurface` can't carry yet (GPUI fork step 5): the transfer (PQ and HLG frames show their code values
-//! as SDR, looking washed out), the primaries (BT.2020 shows as BT.709, undersaturated), more than 8 bits, and HDR
-//! metadata.
+//! The renderer tone maps PQ and HLG to SDR itself. What `VideoSurface` can't carry: Display P3 primaries (drawn as
+//! BT.709), BT.2020 constant luminance (drawn as non-constant), and HDR metadata (it assumes a 1000-nit peak).
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    CpuPlanes, DevicePixels, VideoColor, VideoImage, VideoSurface, YCbCrMatrix, YCbCrRange,
+    ColorPrimaries, CpuFormat, CpuPlanes, DevicePixels, TransferFunction, VideoColor, VideoImage,
+    VideoSurface, YCbCrMatrix, YCbCrRange,
 };
 use lumina_video_core::colour::{self, ColourInfo};
 use lumina_video_core::video::{DecodedFrame, VideoFrame as LuminaFrame};
@@ -146,8 +146,8 @@ impl Colour {
         }
     }
 
-    /// The part of the colour GPUI's renderer takes today: matrix and range. Transfer and primaries are dropped
-    /// until the renderer's HDR step; BT.2020 constant luminance is drawn as non-constant.
+    /// The colour as GPUI's renderer takes it: BT.601 primaries go as BT.709 (close enough to draw as is) and so
+    /// does Display P3 (undersaturated); BT.2020 constant luminance as non-constant.
     #[must_use]
     pub fn video_color(&self) -> VideoColor {
         VideoColor {
@@ -159,6 +159,15 @@ impl Colour {
             range: match self.range {
                 Range::Limited => YCbCrRange::Limited,
                 Range::Full => YCbCrRange::Full,
+            },
+            primaries: match self.primaries {
+                Primaries::Bt2020 => ColorPrimaries::Bt2020,
+                Primaries::Bt601 | Primaries::Bt709 | Primaries::DisplayP3 => ColorPrimaries::Bt709,
+            },
+            transfer: match self.transfer {
+                Transfer::Sdr => TransferFunction::Sdr,
+                Transfer::Pq => TransferFunction::Pq,
+                Transfer::Hlg => TransferFunction::Hlg,
             },
         }
     }
@@ -234,24 +243,24 @@ impl VideoFrame {
         self.source.frame.as_linux_surface()
     }
 
-    /// The frame as a surface for `Window::paint_surface`: tightly packed 8-bit NV12 in new buffers, with the
-    /// frame's matrix and range. GPUI tells frames apart by buffer identity, so call this once per new frame and
-    /// clone the result to draw the same frame again.
+    /// The frame as a surface for `Window::paint_surface`: tightly packed NV12 (8-bit) or P010 (10-bit) in new
+    /// buffers, with the frame's colour. GPUI tells frames apart by buffer identity, so call this once per new frame
+    /// and clone the result to draw the same frame again.
     ///
     /// # Errors
     /// [`ConvertError::NoCpuPixels`] for a GPU-only frame, [`ConvertError::Malformed`] when the planes don't
     /// hold the frame's size.
     pub fn to_surface(&self) -> Result<VideoSurface, ConvertError> {
         let planes = self.planes().ok_or(ConvertError::NoCpuPixels)?;
-        let (y, cb_cr) = to_nv12(self.format, self.width, self.height, planes)?;
+        let (format, y, cb_cr) = to_cpu_planes(self.format, self.width, self.height, planes)?;
         let pixels = |n: u32| {
             i32::try_from(n)
                 .map(DevicePixels)
                 .map_err(|_| ConvertError::Malformed("frame too large"))
         };
         let size = gpui::size(pixels(self.width)?, pixels(self.height)?);
-        let planes = CpuPlanes::new(size, y.into(), cb_cr.into())
-            .map_err(|_| ConvertError::Malformed("NV12 planes don't match the frame size"))?;
+        let planes = CpuPlanes::new(format, size, y.into(), cb_cr.into())
+            .map_err(|_| ConvertError::Malformed("planes don't match the frame size"))?;
         Ok(VideoSurface {
             image: VideoImage::Cpu(planes),
             color: self.colour.video_color(),
@@ -296,7 +305,8 @@ impl VideoFrame {
     }
 
     /// The frame as packed 8-bit RGB, for screenshots: YUV converted with the frame's matrix and range (chroma from
-    /// the nearest sample, 10-bit rounded to 8 first), RGBA with its alpha dropped. A CPU pass over the frame.
+    /// the nearest sample; PQ and HLG as their code values, not tone mapped), RGBA with its alpha dropped. A CPU
+    /// pass over the frame.
     ///
     /// # Errors
     /// As [`VideoFrame::to_surface`].
@@ -315,7 +325,20 @@ impl VideoFrame {
                 .collect());
         }
         let planes = self.planes().ok_or(ConvertError::NoCpuPixels)?;
-        let (y, cb_cr) = to_nv12(self.format, self.width, self.height, planes)?;
+        let (format, y, cb_cr) = to_cpu_planes(self.format, self.width, self.height, planes)?;
+        // Samples on the 8-bit scale: a P010 word is the 10-bit value << 6, so / 256.
+        let samples = |bytes: &[u8]| -> Vec<f32> {
+            match format {
+                CpuFormat::Nv12 => bytes.iter().map(|&b| f32::from(b)).collect(),
+                CpuFormat::P010 => bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&s| f32::from(u16::from_le_bytes(s)) / 256.0)
+                    .collect(),
+            }
+        };
+        let (y, cb_cr) = (samples(&y), samples(&cb_cr));
         let (kr, kb) = match self.colour.matrix {
             Matrix::Bt601 => (0.299, 0.114),
             Matrix::Bt709 => (0.2126, 0.0722),
@@ -332,18 +355,16 @@ impl VideoFrame {
         )]
         let byte = |v: f32| v.round().clamp(0.0, 255.0) as u8;
         let w = self.width as usize;
-        // to_nv12 returned exactly w * h luma bytes and one Cb Cr pair per 2x2 block, so the chunks line up.
-        let chroma_rows: Vec<&[[u8; 2]]> = cb_cr.as_chunks::<2>().0.chunks(w.div_ceil(2)).collect();
+        // to_cpu_planes returned exactly w * h luma samples and one Cb Cr pair per 2x2 block, so the chunks line up.
+        let chroma_rows: Vec<&[[f32; 2]]> =
+            cb_cr.as_chunks::<2>().0.chunks(w.div_ceil(2)).collect();
         let mut rgb = Vec::with_capacity(y.len() * 3);
         for (row, luma_row) in y.chunks(w).enumerate() {
             let chroma = chroma_rows.get(row / 2).copied().unwrap_or_default();
             for (col, &luma) in luma_row.iter().enumerate() {
-                let [cb, cr] = chroma.get(col / 2).copied().unwrap_or([128, 128]);
-                let luma = (f32::from(luma) - black) * luma_scale;
-                let (cb, cr) = (
-                    (f32::from(cb) - 128.0) * chroma_scale,
-                    (f32::from(cr) - 128.0) * chroma_scale,
-                );
+                let [cb, cr] = chroma.get(col / 2).copied().unwrap_or([128.0, 128.0]);
+                let luma = (luma - black) * luma_scale;
+                let (cb, cr) = ((cb - 128.0) * chroma_scale, (cr - 128.0) * chroma_scale);
                 let r = luma + 2.0 * (1.0 - kr) * cr;
                 let b = luma + 2.0 * (1.0 - kb) * cb;
                 let g = (luma - kr * r - kb * b) / (1.0 - kr - kb);
@@ -426,21 +447,13 @@ fn plane_row(plane: Option<&Plane>, row: usize, len: usize) -> Result<&[u8], Con
         .ok_or(ConvertError::Malformed("plane shorter than the frame"))
 }
 
-/// A 10-bit sample rounded to 8 bits.
-// shortcut: 10-bit shown as 8-bit until CpuPlanes takes P010 (renderer step 5).
-fn ten_to_eight(sample: u16) -> u8 {
-    u8::try_from((sample.min(1023) + 2) >> 2).unwrap_or(u8::MAX)
+/// A little-endian 10-bit sample as P010: its value in the high bits. Out-of-range words (bad data) clamp.
+fn p010(sample: [u8; 2]) -> [u8; 2] {
+    (u16::from_le_bytes(sample).min(1023) << 6).to_le_bytes()
 }
 
-/// Little-endian 16-bit samples of a row, with `shift` dropping P010's low padding bits, rounded to 8 bits.
-fn narrow(row: &[u8], shift: u32) -> impl Iterator<Item = u8> + '_ {
-    row.as_chunks::<2>()
-        .0
-        .iter()
-        .map(move |&s| ten_to_eight(u16::from_le_bytes(s) >> shift))
-}
-
-/// Repacks 4:2:0 YUV planes as tightly packed 8-bit NV12: (Y, interleaved Cb Cr).
+/// Repacks 4:2:0 YUV planes tightly for GPUI's `CpuPlanes`: 8-bit as NV12, 10-bit as P010, giving (format, Y,
+/// interleaved Cb Cr).
 #[allow(
     clippy::many_single_char_names,
     reason = "y, u, v, w, h: the standard names in YUV maths"
@@ -448,12 +461,12 @@ fn narrow(row: &[u8], shift: u32) -> impl Iterator<Item = u8> + '_ {
 ///
 /// # Errors
 /// [`ConvertError`] for a non-YUV format, a zero size, or planes that don't hold the frame.
-pub fn to_nv12(
+pub fn to_cpu_planes(
     format: PixelFormat,
     width: u32,
     height: u32,
     planes: &[Plane],
-) -> Result<(Vec<u8>, Vec<u8>), ConvertError> {
+) -> Result<(CpuFormat, Vec<u8>, Vec<u8>), ConvertError> {
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 {
         return Err(ConvertError::Malformed("zero width or height"));
@@ -463,38 +476,50 @@ pub fn to_nv12(
     }
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let (luma, chroma1, chroma2) = (planes.first(), planes.get(1), planes.get(2));
+    let cpu = if format.bit_depth() > 8 {
+        CpuFormat::P010
+    } else {
+        CpuFormat::Nv12
+    };
+    let sample = cpu.bytes_per_sample();
     // The last luma row must exist before allocating: the size comes from the decoder, the planes prove it.
-    plane_row(luma, h - 1, w.saturating_mul(format.bytes_per_sample()))?;
-    let mut y = Vec::with_capacity(w * h);
-    let mut cb_cr = Vec::with_capacity(cw * ch * 2);
+    plane_row(luma, h - 1, w.saturating_mul(sample))?;
+    let mut y = Vec::with_capacity(w * h * sample);
+    let mut cb_cr = Vec::with_capacity(cw * ch * 2 * sample);
     for row in 0..h {
-        match format {
-            PixelFormat::Nv12 | PixelFormat::Yuv420p => {
-                y.extend_from_slice(plane_row(luma, row, w)?);
-            }
-            _ => y.extend(narrow(
-                plane_row(luma, row, w * 2)?,
-                u32::from(format == PixelFormat::P010) * 6,
-            )),
+        let src = plane_row(luma, row, w * sample)?;
+        if format == PixelFormat::Yuv420p10 {
+            y.extend(src.as_chunks::<2>().0.iter().copied().flat_map(p010));
+        } else {
+            y.extend_from_slice(src);
         }
     }
     for row in 0..ch {
         match format {
-            PixelFormat::Nv12 => cb_cr.extend_from_slice(plane_row(chroma1, row, cw * 2)?),
-            PixelFormat::P010 => cb_cr.extend(narrow(plane_row(chroma1, row, cw * 4)?, 6)),
+            PixelFormat::Nv12 | PixelFormat::P010 => {
+                cb_cr.extend_from_slice(plane_row(chroma1, row, cw * 2 * sample)?);
+            }
             PixelFormat::Yuv420p => {
                 let (u, v) = (plane_row(chroma1, row, cw)?, plane_row(chroma2, row, cw)?);
                 cb_cr.extend(u.iter().zip(v).flat_map(|(&u, &v)| [u, v]));
             }
             PixelFormat::Yuv420p10 => {
-                let u = narrow(plane_row(chroma1, row, cw * 2)?, 0);
-                let v = narrow(plane_row(chroma2, row, cw * 2)?, 0);
-                cb_cr.extend(u.zip(v).flat_map(|(u, v)| [u, v]));
+                let (u, v) = (
+                    plane_row(chroma1, row, cw * 2)?,
+                    plane_row(chroma2, row, cw * 2)?,
+                );
+                let (u, v) = (u.as_chunks::<2>().0, v.as_chunks::<2>().0);
+                cb_cr.extend(
+                    u.iter()
+                        .zip(v)
+                        .flat_map(|(&u, &v)| [p010(u), p010(v)])
+                        .flatten(),
+                );
             }
             other => return Err(ConvertError::UnsupportedFormat(other)),
         }
     }
-    Ok((y, cb_cr))
+    Ok((cpu, y, cb_cr))
 }
 
 #[cfg(test)]
@@ -533,7 +558,9 @@ mod tests {
         let u = [1, 2, 0xAA, 0xAA, 0xAA, 3, 4].to_vec();
         let v = [5, 6, 0xAA, 0xAA, 0xAA, 7, 8].to_vec();
         let planes = [plane(y, stride), plane(u, cstride), plane(v, cstride)];
-        let (y, cb_cr) = to_nv12(PixelFormat::Yuv420p, 3, 3, &planes).expect("converts");
+        let (format, y, cb_cr) =
+            to_cpu_planes(PixelFormat::Yuv420p, 3, 3, &planes).expect("converts");
+        assert_eq!(format, CpuFormat::Nv12);
         assert_eq!(y, [0, 1, 2, 10, 11, 12, 20, 21, 22]);
         assert_eq!(cb_cr, [1, 5, 2, 6, 3, 7, 4, 8]);
     }
@@ -541,30 +568,46 @@ mod tests {
     #[test]
     fn nv12_is_copied_without_stride_padding() {
         let planes = [plane(vec![1, 2, 0, 3, 4, 0], 3), plane(vec![9, 8, 0, 0], 4)];
-        let (y, cb_cr) = to_nv12(PixelFormat::Nv12, 2, 2, &planes).expect("converts");
-        assert_eq!((y, cb_cr), (vec![1, 2, 3, 4], vec![9, 8]));
+        let converted = to_cpu_planes(PixelFormat::Nv12, 2, 2, &planes).expect("converts");
+        assert_eq!(converted, (CpuFormat::Nv12, vec![1, 2, 3, 4], vec![9, 8]));
     }
 
     #[test]
-    fn ten_bit_rounds_to_eight() {
-        // Limited-range black, white and grey, the top code, and values that round half up.
-        let luma = [64u16, 940, 512, 1023];
+    fn ten_bit_becomes_p010() {
+        // Limited-range black, white and grey, and the top code; padding after each row.
+        let luma = [64u16, 940, 0xAAAA, 512, 1023, 0xAAAA];
         let (u, v) = (514u16, 1021u16);
-        let i420_10 = [plane(le(&luma), 4), plane(le(&[u]), 2), plane(le(&[v]), 2)];
-        let want = (vec![16, 235, 128, 255], vec![129, 255]);
+        let i420_10 = [plane(le(&luma), 6), plane(le(&[u]), 2), plane(le(&[v]), 2)];
+        let want = (
+            CpuFormat::P010,
+            le(&[64 << 6, 940 << 6, 512 << 6, 1023 << 6]),
+            le(&[u << 6, v << 6]),
+        );
         assert_eq!(
-            to_nv12(PixelFormat::Yuv420p10, 2, 2, &i420_10).expect("converts"),
+            to_cpu_planes(PixelFormat::Yuv420p10, 2, 2, &i420_10).expect("converts"),
             want
         );
-        // P010 keeps the same 10 bits at the top of each 16-bit word.
-        let shifted: Vec<u16> = luma.iter().map(|s| s << 6).collect();
-        let p010 = [plane(le(&shifted), 4), plane(le(&[u << 6, v << 6]), 4)];
+        // P010 from the decoder already has the 10 bits at the top of each word: copied as is.
+        let decoded = [plane(want.1.clone(), 4), plane(want.2.clone(), 4)];
         assert_eq!(
-            to_nv12(PixelFormat::P010, 2, 2, &p010).expect("converts"),
+            to_cpu_planes(PixelFormat::P010, 2, 2, &decoded).expect("converts"),
             want
         );
         // Out-of-range words (bad data) clamp instead of wrapping.
-        assert_eq!(ten_to_eight(u16::MAX), 255);
+        assert_eq!(p010(u16::MAX.to_le_bytes()), (1023u16 << 6).to_le_bytes());
+        // Screenshots read P010 on the 8-bit scale: limited-range black and white, neutral chroma.
+        let grey = [
+            plane(le(&[64, 940, 64, 940]), 4),
+            plane(le(&[512]), 2),
+            plane(le(&[512]), 2),
+        ];
+        let cpu = CpuFrame::new(PixelFormat::Yuv420p10, 2, 2, grey.to_vec());
+        let source = Arc::new(LuminaFrame::new(Duration::ZERO, DecodedFrame::Cpu(cpu)));
+        let frame = VideoFrame::from_lumina(source, LIMITED_709).expect("yuv");
+        assert_eq!(
+            frame.to_rgb(),
+            Ok([[0; 3], [255; 3], [0; 3], [255; 3]].concat())
+        );
     }
 
     #[test]
@@ -576,26 +619,26 @@ mod tests {
                 plane(vec![128; 4], 2),
             ]
         };
-        assert!(to_nv12(PixelFormat::Yuv420p, 4, 4, &good()).is_ok());
+        assert!(to_cpu_planes(PixelFormat::Yuv420p, 4, 4, &good()).is_ok());
         let mut short_luma = good();
         short_luma[0].data.truncate(10);
         assert_eq!(
-            to_nv12(PixelFormat::Yuv420p, 4, 4, &short_luma),
+            to_cpu_planes(PixelFormat::Yuv420p, 4, 4, &short_luma),
             Err(ConvertError::Malformed("plane shorter than the frame"))
         );
         let mut short_chroma = good();
         short_chroma[2].data.truncate(3);
-        assert!(to_nv12(PixelFormat::Yuv420p, 4, 4, &short_chroma).is_err());
-        assert!(to_nv12(PixelFormat::Yuv420p, 4, 4, &good()[..2]).is_err());
-        assert!(to_nv12(PixelFormat::Nv12, 4, 4, &[]).is_err());
+        assert!(to_cpu_planes(PixelFormat::Yuv420p, 4, 4, &short_chroma).is_err());
+        assert!(to_cpu_planes(PixelFormat::Yuv420p, 4, 4, &good()[..2]).is_err());
+        assert!(to_cpu_planes(PixelFormat::Nv12, 4, 4, &[]).is_err());
         let mut narrow_stride = good();
         narrow_stride[0].stride = 2;
-        assert!(to_nv12(PixelFormat::Yuv420p, 4, 4, &narrow_stride).is_err());
-        assert!(to_nv12(PixelFormat::Yuv420p, 0, 4, &good()).is_err());
-        assert!(to_nv12(PixelFormat::P010, 4, 4, &good()).is_err());
-        assert!(to_nv12(PixelFormat::Yuv420p, u32::MAX, u32::MAX, &good()).is_err());
+        assert!(to_cpu_planes(PixelFormat::Yuv420p, 4, 4, &narrow_stride).is_err());
+        assert!(to_cpu_planes(PixelFormat::Yuv420p, 0, 4, &good()).is_err());
+        assert!(to_cpu_planes(PixelFormat::P010, 4, 4, &good()).is_err());
+        assert!(to_cpu_planes(PixelFormat::Yuv420p, u32::MAX, u32::MAX, &good()).is_err());
         assert_eq!(
-            to_nv12(PixelFormat::Rgba, 4, 4, &good()),
+            to_cpu_planes(PixelFormat::Rgba, 4, 4, &good()),
             Err(ConvertError::UnsupportedFormat(PixelFormat::Rgba))
         );
     }
@@ -626,13 +669,7 @@ mod tests {
             (&planes.y()[..], &planes.cb_cr()[..]),
             (&[235u8; 4][..], &[128u8, 128][..])
         );
-        assert_eq!(
-            surface.color,
-            VideoColor {
-                matrix: YCbCrMatrix::Bt709,
-                range: YCbCrRange::Limited
-            }
-        );
+        assert_eq!(surface.color, VideoColor::BT709);
         // A clone redraws the same frame; converting again makes a new one (GPUI compares buffer identity).
         assert_eq!(surface.clone(), surface);
         assert_ne!(frame.to_surface().expect("cpu"), surface);
@@ -703,14 +740,24 @@ mod tests {
             colour.video_color(),
             VideoColor {
                 matrix: YCbCrMatrix::Bt2020Ncl,
-                range: YCbCrRange::Full
+                range: YCbCrRange::Full,
+                primaries: ColorPrimaries::Bt2020,
+                transfer: TransferFunction::Pq,
             }
+        );
+        let hlg = ColourInfo {
+            transfer: colour::Transfer::Hlg,
+            ..hdr
+        };
+        assert_eq!(
+            Colour::from_lumina(&hlg, 1080).video_color().transfer,
+            TransferFunction::Hlg
         );
         assert_eq!(
             Colour::guess(480).video_color(),
             VideoColor {
                 matrix: YCbCrMatrix::Bt601,
-                range: YCbCrRange::Limited
+                ..VideoColor::BT709
             }
         );
     }
