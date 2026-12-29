@@ -96,6 +96,8 @@ pub struct Player {
     // frame lumina handed out before it was due on it. Restarted by play, pause, seek and speed changes.
     clock: Option<(Instant, Duration, f32)>,
     held: Option<Arc<LuminaFrame>>,
+    // Where the last seek goes, until a frame from there arrives: earlier frames are from before it.
+    seek_target: Option<Duration>,
 }
 
 impl Player {
@@ -141,6 +143,7 @@ impl Player {
             ended: false,
             clock: None,
             held: None,
+            seek_target: None,
         })
     }
 
@@ -169,11 +172,25 @@ impl Player {
             return Ok(None);
         }
         self.core.sync_metadata_from_decode_thread();
-        let Some(frame) = self.held.take().or_else(|| self.core.poll_new_frame()) else {
-            if self.core.is_eos() && self.core.is_queue_empty() {
-                self.ended = true;
+        let frame = loop {
+            let Some(frame) = self.held.take().or_else(|| self.core.poll_new_frame()) else {
+                if self.core.is_eos() && self.core.is_queue_empty() {
+                    self.ended = true;
+                }
+                return Ok(None);
+            };
+            // lumina's seeks are exact (media_decoder.rs:864-868), so an earlier frame was decoded before the seek
+            // reached its decode thread, and left the queue before the thread flushed it. Its scheduler started
+            // its clock on that frame (frame_queue.rs:2490-2512): restart it for the next one.
+            if let Some(target) = self
+                .seek_target
+                .filter(|&target| frame.pts + Duration::from_millis(1) < target)
+            {
+                self.core.scheduler_mut().seek(target);
+                continue;
             }
-            return Ok(None);
+            self.seek_target = None;
+            break frame;
         };
         if !self.due(&frame) {
             self.held = Some(frame);
@@ -217,6 +234,7 @@ impl Player {
         }
         if let Some(position) = self.pending_seek.take() {
             self.core.seek(position);
+            self.seek_target = Some(position);
             self.shown = Some(position);
         }
         if std::mem::take(&mut self.pending_play) {
@@ -286,6 +304,7 @@ impl Player {
         self.held = None;
         self.clock = None;
         self.core.seek(position);
+        self.seek_target = Some(position);
         self.shown = Some(position);
     }
 
