@@ -20,6 +20,10 @@ thiserror = "2"
 # Opens a real window for examples/play.rs: the platform backend (X11 and Wayland on Linux).
 gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "24f409c8259d729aebbd3c1d3a834ee687e7843c", default-features = false, features = ["x11", "wayland"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The wgpu renderer GPUI uses on Linux, drawing offscreen: tests check it shows real frames in the right colours.
+gpui_renderer_wgpu = { git = "https://github.com/cinevale/gpui", rev = "24f409c8259d729aebbd3c1d3a834ee687e7843c", features = ["headless-renderer"] }
+
 # The AGENTS.md section 4 lint floor; allow a lint only per item, with a reason.
 [lints.rust]
 unsafe_code = "forbid"

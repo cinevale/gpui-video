@@ -1723,6 +1723,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "gpui_renderer_wgpu",
  "lumina-video-core",
  "thiserror 2.0.27",
 ]
