@@ -1,0 +1,450 @@
+//! `Player`: the playback API the app uses, over lumina-video's `CorePlayer`.
+//!
+//! Pull model: the owner calls [`Player::poll`] every repaint; it finishes opening, applies the start/end range,
+//! and hands out a frame when a new one is due (lumina's scheduler keeps audio as the master clock).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use lumina_video_core::colour::ColourInfo;
+use lumina_video_core::media_backend::{StreamKind, default_providers};
+use lumina_video_core::player::CorePlayer;
+use lumina_video_core::video::VideoState;
+
+pub use lumina_video_core::media_info::AudioTrack;
+
+use crate::convert::{Colour, ConvertError, VideoFrame};
+
+/// Lowest and highest playback speed lumina accepts.
+pub const SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.25..=4.0;
+
+/// What to play.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// A file on this computer.
+    Path(PathBuf),
+    /// An `http`, `https` or `file` URL (HLS playlists and IPTV streams included).
+    Url(String),
+}
+
+impl From<&Path> for Source {
+    fn from(path: &Path) -> Self {
+        Self::Path(path.to_path_buf())
+    }
+}
+
+/// Why the player refused a request.
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum PlayerError {
+    /// The path isn't valid UTF-8, contains a NUL, or the URL's scheme isn't one we play.
+    #[error("can't play this source: {0}")]
+    InvalidSource(String),
+    /// The range's end isn't after its start.
+    #[error("the end of the range must be after its start")]
+    InvalidRange,
+    /// Speed outside [`SPEED_RANGE`] or not a number.
+    #[error("speed {0} is outside 0.25 to 4")]
+    InvalidSpeed(f32),
+    /// No audio track with that index.
+    #[error("no audio track {0}")]
+    NoSuchTrack(u32),
+    /// A frame couldn't be handed to the renderer.
+    #[error(transparent)]
+    Frame(#[from] ConvertError),
+}
+
+/// Where playback stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    /// Opening the source (probing, starting the decoder).
+    Opening,
+    /// Open and paused (a freshly opened source starts here, like the C++ player's `load`).
+    Paused,
+    /// Playing.
+    Playing,
+    /// Waiting for data. lumina declares this state but nothing sets it yet (see [`Player::state`]).
+    Buffering,
+    /// Reached the end of the media, or of the range given to [`Player::open`].
+    Ended,
+    /// The source couldn't be opened or decoded; the message says why.
+    Failed(String),
+}
+
+/// A media player: open a source, control playback, pull frames.
+///
+/// Threads: lumina's init, decode and audio threads belong to `core`, whose `Drop` stops and joins them; the
+/// colour probe thread belongs to `probe` and is cancelled and joined in our `Drop`.
+pub struct Player {
+    core: CorePlayer,
+    // Reads the stream's colour tags off the UI thread; cancelled by `probe_cancel`, joined in Drop.
+    probe: Option<JoinHandle<Option<ColourInfo>>>,
+    probe_cancel: Arc<AtomicBool>,
+    colour: Option<Colour>,
+    start: Option<Duration>,
+    end: Option<Duration>,
+    // Asked before lumina had a decoder to act on; applied once it has one.
+    pending_play: bool,
+    pending_seek: Option<Duration>,
+    // The last frame handed out (or the seek target until its frame arrives): lumina's own clock reads wrong
+    // for files without sound (0.8 s after 6 s of a silent HEVC clip).
+    shown: Option<Duration>,
+    ended: bool,
+}
+
+impl Player {
+    /// Starts opening `source`, paused at `start` (or the beginning); playback stops at `end` if given.
+    /// Returns at once: opening continues on lumina's thread and [`Player::poll`] picks up the result.
+    ///
+    /// # Errors
+    /// [`PlayerError::InvalidSource`] or [`PlayerError::InvalidRange`]; a source that exists but can't be
+    /// played shows up later as [`State::Failed`].
+    pub fn open(
+        source: &Source,
+        start: Option<Duration>,
+        end: Option<Duration>,
+    ) -> Result<Self, PlayerError> {
+        if let (Some(s), Some(e)) = (start, end)
+            && e <= s
+        {
+            return Err(PlayerError::InvalidRange);
+        }
+        let url = source_url(source)?;
+        let mut core = CorePlayer::new(url.clone());
+        core.init_decoder();
+        let probe_cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&probe_cancel);
+        // shortcut: the colour tags come from a second demuxer open (lumina keeps its decoder, and `colour()`, to
+        // itself in CorePlayer::new; with_decoder would lose its audio thread), until lumina passes colour out.
+        let probe = std::thread::Builder::new()
+            .name("gpui-video colour probe".into())
+            .spawn(move || probe_colour(&url, cancel))
+            .ok();
+        Ok(Self {
+            core,
+            probe,
+            probe_cancel,
+            colour: None,
+            start: start.filter(|s| !s.is_zero()),
+            end,
+            pending_play: false,
+            pending_seek: None,
+            shown: None,
+            ended: false,
+        })
+    }
+
+    /// Advances the player and returns the frame to show now, if it changed since the last call.
+    /// Call on every repaint while the player is shown.
+    ///
+    /// # Errors
+    /// [`PlayerError::Frame`] when the decoder hands out a frame this crate can't describe.
+    pub fn poll(&mut self) -> Result<Option<VideoFrame>, PlayerError> {
+        if !self.core.is_initialized() {
+            if !self.core.check_init_complete() {
+                return Ok(None);
+            }
+            self.on_opened();
+        }
+        if matches!(self.core.state(), VideoState::Error(_)) {
+            return Ok(None);
+        }
+        self.core.sync_metadata_from_decode_thread();
+        let Some(frame) = self.core.poll_new_frame() else {
+            if self.core.is_eos() && self.core.is_queue_empty() {
+                self.ended = true;
+            }
+            return Ok(None);
+        };
+        if self.end.is_some_and(|end| frame.pts >= end) {
+            self.core.pause();
+            self.ended = true;
+            return Ok(None);
+        }
+        self.shown = Some(frame.pts);
+        let colour = self.colour();
+        Ok(Some(VideoFrame::from_lumina(frame, colour)?))
+    }
+
+    fn on_opened(&mut self) {
+        if let Some(start) = self.start.take() {
+            self.pending_seek.get_or_insert(start);
+        }
+        if let Some(position) = self.pending_seek.take() {
+            self.core.seek(position);
+            self.shown = Some(position);
+        }
+        if std::mem::take(&mut self.pending_play) {
+            self.core.play();
+        } else {
+            // lumina leaves `Ready` for `Playing` on its first preview frame; say paused explicitly.
+            self.core.pause();
+        }
+    }
+
+    /// The stream's colour once probed; until then (or if untagged), the usual guess for its height.
+    fn colour(&mut self) -> Colour {
+        if self.colour.is_none() && self.probe.as_ref().is_some_and(JoinHandle::is_finished) {
+            let height = self.core.dimensions().map_or(0, |(_, h)| h);
+            let info = self
+                .probe
+                .take()
+                .and_then(|probe| probe.join().ok().flatten());
+            self.colour = Some(info.map_or(Colour::guess(height), |info| {
+                Colour::from_lumina(&info, height)
+            }));
+        }
+        self.colour
+            .unwrap_or_else(|| Colour::guess(self.core.dimensions().map_or(0, |(_, h)| h)))
+    }
+
+    /// Plays (or asks to, while still opening). From the end, starts again from the beginning.
+    pub fn play(&mut self) {
+        if !self.core.is_initialized() {
+            self.pending_play = true;
+            return;
+        }
+        if std::mem::take(&mut self.ended) {
+            self.seek(self.start_or_zero());
+        }
+        self.core.play();
+    }
+
+    fn start_or_zero(&self) -> Duration {
+        self.start.unwrap_or_default()
+    }
+
+    /// Pauses; the current frame stays.
+    pub fn pause(&mut self) {
+        self.pending_play = false;
+        self.core.pause();
+    }
+
+    /// Plays if paused, pauses if playing.
+    pub fn toggle(&mut self) {
+        if self.state() == State::Playing {
+            self.pause();
+        } else {
+            self.play();
+        }
+    }
+
+    /// Seeks to `position` (to the nearest frame lumina lands on), keeping play/pause as it was.
+    pub fn seek(&mut self, position: Duration) {
+        if !self.core.is_initialized() {
+            self.pending_seek = Some(position);
+            return;
+        }
+        self.ended = false;
+        self.core.seek(position);
+        self.shown = Some(position);
+    }
+
+    /// Sets the playback speed.
+    ///
+    /// # Errors
+    /// [`PlayerError::InvalidSpeed`] outside [`SPEED_RANGE`] (lumina would ignore it silently).
+    pub fn set_speed(&mut self, speed: f32) -> Result<(), PlayerError> {
+        if !SPEED_RANGE.contains(&speed) {
+            return Err(PlayerError::InvalidSpeed(speed));
+        }
+        self.core.set_speed(speed);
+        Ok(())
+    }
+
+    /// The current playback speed.
+    #[must_use]
+    pub fn speed(&self) -> f32 {
+        self.core.speed()
+    }
+
+    /// Sets the volume, 0 to 100 (higher values are taken as 100).
+    pub fn set_volume(&mut self, volume: u32) {
+        self.core.set_volume(volume.min(100));
+    }
+
+    /// The volume, 0 to 100.
+    #[must_use]
+    pub fn volume(&self) -> u32 {
+        self.core.audio_handle().volume()
+    }
+
+    /// Mutes or unmutes, keeping the volume.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.core.set_muted(muted);
+    }
+
+    /// Whether the sound is muted.
+    #[must_use]
+    pub fn muted(&self) -> bool {
+        self.core.audio_handle().is_muted()
+    }
+
+    /// The playback position on the media's timeline: the frame [`Player::poll`] last handed out (or where a
+    /// seek is going), so it moves only while the player is polled.
+    #[must_use]
+    pub fn position(&self) -> Duration {
+        self.shown
+            .or(self.pending_seek)
+            .or(self.start)
+            .unwrap_or_default()
+    }
+
+    /// The media's length, once known (live streams may never say).
+    #[must_use]
+    pub fn duration(&self) -> Option<Duration> {
+        self.core.duration()
+    }
+
+    /// The video's size in pixels, once known.
+    #[must_use]
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        self.core.dimensions().filter(|&(w, h)| w > 0 && h > 0)
+    }
+
+    /// Where playback stands.
+    ///
+    /// lumina never enters `Buffering` today (it reports `buffering_percent` and audio stalls instead), so
+    /// [`State::Buffering`] here means playing with less than a full read-ahead or a stalled audio clock; there is
+    /// no "paused for cache" yet.
+    #[must_use]
+    pub fn state(&self) -> State {
+        if self.ended {
+            return State::Ended;
+        }
+        match self.core.state() {
+            VideoState::Loading => State::Opening,
+            VideoState::Ready | VideoState::Paused { .. } => {
+                if self.pending_play {
+                    State::Playing
+                } else {
+                    State::Paused
+                }
+            }
+            VideoState::Playing { .. } | VideoState::Buffering { .. } => {
+                if self.core.buffering_percent() < 100 || self.core.is_audio_stall() {
+                    State::Buffering
+                } else {
+                    State::Playing
+                }
+            }
+            VideoState::Ended => State::Ended,
+            VideoState::Error(e) => State::Failed(e.to_string()),
+        }
+    }
+
+    /// The source's audio tracks.
+    #[must_use]
+    pub fn audio_tracks(&self) -> Vec<AudioTrack> {
+        self.core.media_info().audio_tracks
+    }
+
+    /// The audio track playing, by [`AudioTrack::index`].
+    #[must_use]
+    pub fn selected_audio_track(&self) -> Option<u32> {
+        self.core.media_info().selected_audio
+    }
+
+    /// Switches to another audio track, by [`AudioTrack::index`].
+    ///
+    /// # Errors
+    /// [`PlayerError::NoSuchTrack`] if the source has no such track.
+    pub fn select_audio_track(&mut self, index: u32) -> Result<(), PlayerError> {
+        if !self.audio_tracks().iter().any(|t| t.index == index) {
+            return Err(PlayerError::NoSuchTrack(index));
+        }
+        self.core.select_audio_track(index);
+        Ok(())
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.probe_cancel.store(true, Ordering::Release);
+        if let Some(probe) = self.probe.take() {
+            // A probe that panicked has nothing to clean up; its colour is simply not used.
+            let _ = probe.join();
+        }
+        // `core` drops after this, stopping and joining lumina's threads (CorePlayer::drop).
+    }
+}
+
+/// The URL lumina opens for `source`, refusing what it shouldn't open.
+fn source_url(source: &Source) -> Result<String, PlayerError> {
+    match source {
+        Source::Path(path) => {
+            let text = path
+                .to_str()
+                .ok_or_else(|| PlayerError::InvalidSource("the path isn't valid UTF-8".into()))?;
+            if text.contains('\0') || text.is_empty() {
+                return Err(PlayerError::InvalidSource(
+                    "empty path or NUL in the path".into(),
+                ));
+            }
+            let absolute = std::path::absolute(path)
+                .map_err(|e| PlayerError::InvalidSource(e.to_string()))?
+                .to_string_lossy()
+                .into_owned();
+            // lumina percent-decodes file:// URLs, so a literal '%' in a file name must be escaped.
+            Ok(format!("file://{}", absolute.replace('%', "%25")))
+        }
+        Source::Url(url) => {
+            // Only schemes we mean to play: FFmpeg would otherwise open its other protocols (concat:, pipe:...).
+            let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+            match scheme.as_deref() {
+                Some("http" | "https" | "file") if !url.contains('\0') => Ok(url.clone()),
+                _ => Err(PlayerError::InvalidSource(
+                    "only http, https and file URLs play".into(),
+                )),
+            }
+        }
+    }
+}
+
+/// The video stream's colour tags, read from the container without starting a decoder.
+fn probe_colour(url: &str, cancel: Arc<AtomicBool>) -> Option<ColourInfo> {
+    let providers = default_providers()?;
+    let demuxer = providers.demuxer.open_cancellable(url, cancel).ok()?;
+    let stream = demuxer.info().best(StreamKind::Video)?;
+    lumina_video_core::ffmpeg_media::stream_colour(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sources_become_urls() {
+        let path = Source::Path(PathBuf::from("/tmp/100% bunny.mp4"));
+        assert_eq!(
+            source_url(&path).as_deref(),
+            Ok("file:///tmp/100%25 bunny.mp4")
+        );
+        let url = Source::Url("https://example.org/a.m3u8".into());
+        assert_eq!(
+            source_url(&url).as_deref(),
+            Ok("https://example.org/a.m3u8")
+        );
+        for bad in ["concat:/a|/b", "pipe:0", "ftp://x/y", "/no/scheme"] {
+            assert!(source_url(&Source::Url(bad.into())).is_err(), "{bad}");
+        }
+        assert!(source_url(&Source::Path(PathBuf::new())).is_err());
+    }
+
+    #[test]
+    fn bad_ranges_and_speeds_are_refused() {
+        let s = |secs| Some(Duration::from_secs(secs));
+        let open = Player::open(&Source::Path("/nonexistent.mp4".into()), s(5), s(5));
+        assert!(matches!(open, Err(PlayerError::InvalidRange)));
+        let mut player = Player::open(&Source::Path("/nonexistent.mp4".into()), None, None)
+            .expect("opens lazily");
+        assert_eq!(player.set_speed(8.0), Err(PlayerError::InvalidSpeed(8.0)));
+        assert!(player.set_speed(f32::NAN).is_err());
+        assert_eq!(
+            player.select_audio_track(3),
+            Err(PlayerError::NoSuchTrack(3))
+        );
+    }
+}

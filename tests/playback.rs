@@ -1,0 +1,203 @@
+//! Playback against the reference media (skipped when it isn't downloaded).
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::{H264, HEVC, media, poll_until};
+use gpui_video::convert::{Colour, Matrix, Range};
+use gpui_video::{Player, Source, State};
+
+const OPEN: Duration = Duration::from_secs(15);
+
+fn open_muted(name: &str) -> Option<Player> {
+    let path = media(name)?;
+    let mut player = Player::open(&Source::Path(path), None, None).expect("valid source");
+    player.set_muted(true);
+    Some(player)
+}
+
+#[test]
+fn opens_paused_with_ffprobes_duration_and_tracks() {
+    let Some(mut player) = open_muted(H264) else {
+        return;
+    };
+    poll_until(&mut player, OPEN, "the file to open", |p, _| {
+        p.state() != State::Opening
+    });
+    assert_eq!(player.state(), State::Paused);
+    assert_eq!(player.dimensions(), Some((1920, 1080)));
+    let duration = player.duration().expect("a file has a duration");
+    if let Some(probed) = common::ffprobe_duration(&media(H264).expect("present")) {
+        let diff = duration.abs_diff(probed);
+        assert!(
+            diff <= Duration::from_millis(100),
+            "lumina {duration:?}, ffprobe {probed:?}"
+        );
+    }
+    // The cut keeps both of the release's audio tracks (MP3 stereo, AC-3 5.1).
+    let tracks = player.audio_tracks();
+    assert_eq!(tracks.len(), 2, "{tracks:?}");
+    let second = tracks[1].index;
+    player.select_audio_track(second).expect("listed track");
+}
+
+#[test]
+fn frames_arrive_in_order_with_colour() {
+    let Some(mut player) = open_muted(H264) else {
+        return;
+    };
+    player.play();
+    let frames = poll_until(&mut player, OPEN, "30 frames", |_, frames| {
+        frames.len() >= 30
+    });
+    assert!(
+        frames.windows(2).all(|w| w[0].pts < w[1].pts),
+        "pts not increasing"
+    );
+    let frame = &frames[29];
+    assert_eq!((frame.width, frame.height), (1920, 1080));
+    // The release is untagged, so 1080 lines means the BT.709 limited guess.
+    assert_eq!(frame.colour, Colour::guess(1080));
+    assert_eq!(
+        (frame.colour.matrix, frame.colour.range),
+        (Matrix::Bt709, Range::Limited)
+    );
+    let bgra = frame.to_bgra().expect("CPU frame");
+    assert_eq!(bgra.len(), 1920 * 1080 * 4);
+    assert!(bgra.iter().any(|&b| b != bgra[0]), "a uniform frame");
+}
+
+#[test]
+fn hevc_plays() {
+    let Some(mut player) = open_muted(HEVC) else {
+        return;
+    };
+    player.play();
+    let frames = poll_until(&mut player, OPEN, "30 HEVC frames", |_, frames| {
+        frames.len() >= 30
+    });
+    assert!(frames.windows(2).all(|w| w[0].pts < w[1].pts));
+    frames[29].to_bgra().expect("CPU frame");
+    // A file with no sound: the position follows the frames (lumina's own clock read 0.8 s after 6 s here).
+    assert_eq!(player.position(), frames[29].pts);
+}
+
+#[test]
+fn seek_lands_near_the_target() {
+    let Some(mut player) = open_muted(H264) else {
+        return;
+    };
+    player.play();
+    poll_until(&mut player, OPEN, "a first frame", |_, frames| {
+        !frames.is_empty()
+    });
+    let target = Duration::from_secs(15);
+    player.seek(target);
+    let frames = poll_until(
+        &mut player,
+        Duration::from_secs(5),
+        "a frame after the seek",
+        |_, frames| {
+            frames
+                .last()
+                .is_some_and(|f| f.pts >= target.saturating_sub(Duration::from_secs(1)))
+        },
+    );
+    let landed = frames.last().expect("waited for it").pts;
+    assert!(
+        landed <= target + Duration::from_millis(1500),
+        "landed at {landed:?}"
+    );
+    assert!(
+        player.position() >= target.saturating_sub(Duration::from_secs(1)),
+        "position {:?}",
+        player.position()
+    );
+}
+
+#[test]
+fn start_and_end_bound_playback() {
+    let Some(path) = media(H264) else { return };
+    let (start, end) = (Duration::from_secs(10), Duration::from_secs(11));
+    let mut player =
+        Player::open(&Source::Path(path), Some(start), Some(end)).expect("valid range");
+    player.set_muted(true);
+    player.play();
+    let frames = poll_until(&mut player, OPEN, "the end of the range", |p, _| {
+        p.state() == State::Ended
+    });
+    let first = frames.first().expect("frames in the range").pts;
+    assert!(
+        first >= start.saturating_sub(Duration::from_secs(1)),
+        "first frame at {first:?}"
+    );
+    assert!(frames.iter().all(|f| f.pts < end), "a frame past the end");
+}
+
+#[test]
+fn pause_stops_the_clock() {
+    let Some(mut player) = open_muted(H264) else {
+        return;
+    };
+    player.play();
+    poll_until(&mut player, OPEN, "playback", |_, frames| frames.len() >= 5);
+    player.pause();
+    assert_eq!(player.state(), State::Paused);
+    let paused_at = player.position();
+    // Watch for half a second: no frame past the pause and no movement of the clock.
+    let watch = Instant::now();
+    let frames = poll_until(
+        &mut player,
+        Duration::from_secs(2),
+        "the watch to end",
+        |_, _| watch.elapsed() >= Duration::from_millis(500),
+    );
+    let one_frame = Duration::from_millis(40);
+    assert!(
+        frames.iter().all(|f| f.pts <= paused_at + one_frame),
+        "frames after pause: {frames:?}"
+    );
+    assert!(
+        player.position() <= paused_at + one_frame,
+        "{:?} -> {:?}",
+        paused_at,
+        player.position()
+    );
+    player.play();
+    poll_until(
+        &mut player,
+        Duration::from_secs(5),
+        "playback to resume",
+        |p, _| p.position() > paused_at + one_frame,
+    );
+}
+
+#[test]
+fn broken_files_fail_without_hanging() {
+    let Some(path) = media(H264) else { return };
+    let dir = std::env::temp_dir().join(format!("gpui-video-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    // A copy cut to its first megabyte (the index is at the end), and bytes that aren't video at all.
+    let mut head = std::fs::read(&path).expect("reference file");
+    head.truncate(1 << 20);
+    let truncated = dir.join("truncated.mp4");
+    std::fs::write(&truncated, &head).expect("write");
+    let garbage = dir.join("garbage.mp4");
+    std::fs::write(&garbage, b"not a video ".repeat(10_000)).expect("write");
+    let missing = dir.join("missing.mp4");
+
+    for file in [&truncated, &garbage, &missing] {
+        let mut player =
+            Player::open(&Source::Path(file.clone()), None, None).expect("opens lazily");
+        player.play();
+        poll_until(&mut player, OPEN, "a failure", |p, _| {
+            matches!(p.state(), State::Failed(_))
+        });
+        let State::Failed(why) = player.state() else {
+            unreachable!()
+        };
+        eprintln!("{}: {why}", file.display());
+    }
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
