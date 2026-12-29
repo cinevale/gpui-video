@@ -18,6 +18,7 @@ pub const PQ: &str = "bbb-2160p-pq-10s.mp4";
 pub const HLG: &str = "bbb-1080p-hlg-10s.mp4";
 pub const MKV: &str = "bbb-1080p-tracks-30s.mkv";
 pub const YUVJ: &str = "bbb-720p-yuvj420p-10s.mp4";
+pub const UHD_HEVC: &str = "bbb-2160p-hevc-10s.mp4";
 
 /// A reference file from `$CINEVALE_MEDIA` (default `~/.cache/cinevale-media`), or `None` after saying why the test
 /// is skipped.
@@ -314,4 +315,87 @@ pub fn ffprobe_colour(path: &std::path::Path) -> Option<Colour> {
             _ => guess.primaries,
         },
     })
+}
+
+/// Per-channel absolute differences: (max, mean, 99.9th percentile).
+pub fn diff_stats(ours: &[u8], theirs: &[u8], stride: usize, channel: usize) -> (u8, f64, u8) {
+    let mut histogram = [0u64; 256];
+    for (a, b) in ours
+        .iter()
+        .skip(channel)
+        .step_by(stride)
+        .zip(theirs.iter().skip(channel).step_by(stride))
+    {
+        histogram[usize::from(a.abs_diff(*b))] += 1;
+    }
+    let count: u64 = histogram.iter().sum();
+    let max = histogram.iter().rposition(|&n| n > 0).unwrap_or(0);
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "pixel counts are far below 2^52"
+    )]
+    let mean = histogram
+        .iter()
+        .enumerate()
+        .map(|(d, &n)| d as f64 * n as f64)
+        .sum::<f64>()
+        / count as f64;
+    let mut seen = 0;
+    let p999 = histogram
+        .iter()
+        .position(|&n| {
+            seen += n;
+            seen * 1000 >= count * 999
+        })
+        .unwrap_or(255);
+    let byte = |d: usize| u8::try_from(d).expect("a difference of bytes");
+    (byte(max), mean, byte(p999))
+}
+
+/// A scene drawing `surface` at its own size, offscreen, and that size.
+pub fn scene(
+    surface: gpui::VideoSurface,
+    width: u32,
+    height: u32,
+) -> (gpui::Scene, gpui::Size<gpui::DevicePixels>) {
+    use gpui::{Bounds, ContentMask, DevicePixels, PaintSurface, Point, ScaledPixels, Scene, Size};
+    #[allow(clippy::cast_precision_loss, reason = "video sizes are exact in f32")]
+    let bounds = Bounds {
+        origin: Point::default(),
+        size: Size {
+            width: ScaledPixels(width as f32),
+            height: ScaledPixels(height as f32),
+        },
+    };
+    let mut scene = Scene::default();
+    scene.insert_primitive(PaintSurface {
+        order: 0,
+        bounds,
+        content_mask: ContentMask { bounds },
+        surface,
+    });
+    scene.finish();
+    let size = Size {
+        width: DevicePixels(i32::try_from(width).expect("small")),
+        height: DevicePixels(i32::try_from(height).expect("small")),
+    };
+    (scene, size)
+}
+
+/// Draws `surface` with GPUI's wgpu renderer, offscreen at its own size; BGRA bytes, or `None` without a GPU.
+#[cfg(target_os = "linux")]
+pub fn draw(surface: gpui::VideoSurface, width: u32, height: u32) -> Option<Vec<u8>> {
+    use gpui::PlatformHeadlessRenderer;
+    let (scene, size) = scene(surface, width, height);
+    let mut renderer = match gpui_renderer_wgpu::WgpuHeadlessRenderer::new() {
+        Ok(renderer) => renderer,
+        Err(e) => {
+            eprintln!("SKIPPED: no GPU adapter for the wgpu renderer ({e:#})");
+            return None;
+        }
+    };
+    let image = renderer
+        .render_scene_to_image(&scene, size)
+        .expect("the renderer draws the frame");
+    Some(image.into_bytes())
 }

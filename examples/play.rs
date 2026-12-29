@@ -92,6 +92,10 @@ fn shape(text: &str) -> Option<f32> {
     Some(w.parse::<f32>().ok()? / h.parse::<f32>().ok()?)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "an example's main: arguments, setup and the run read top to bottom"
+)]
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(path) = args.next() else {
@@ -130,24 +134,7 @@ fn main() {
         }
     }
 
-    let opened = Instant::now();
-    let mut player = match Player::open(&Source::Path(path.into()), seek, None) {
-        Ok(player) => player,
-        Err(e) => {
-            eprintln!("can't open: {e}");
-            std::process::exit(1);
-        }
-    };
-    player.set_muted(mute);
-    for file in subtitles {
-        if let Err(e) = player.add_subtitle(std::path::Path::new(&file)) {
-            eprintln!("{file}: {e}");
-        }
-    }
-    if quit_after.is_some() {
-        player.play();
-    }
-
+    let source = Source::Path(path.into());
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.0), px(720.0)), cx);
         let options = WindowOptions {
@@ -157,6 +144,30 @@ fn main() {
             ..Default::default()
         };
         let opening = cx.open_window(options, move |window, cx| {
+            let opened = Instant::now();
+            // With hwdec, how to decode depends on the window's renderer (zero copy only where it imports dmabufs).
+            #[cfg(feature = "hwdec")]
+            let player = Player::open_with(
+                &source,
+                seek,
+                None,
+                gpui_video::element::decoding_for(window),
+            );
+            #[cfg(not(feature = "hwdec"))]
+            let player = Player::open(&source, seek, None);
+            let mut player = player.unwrap_or_else(|e| {
+                eprintln!("can't open: {e}");
+                std::process::exit(1);
+            });
+            player.set_muted(mute);
+            for file in &subtitles {
+                if let Err(e) = player.add_subtitle(std::path::Path::new(file)) {
+                    eprintln!("{file}: {e}");
+                }
+            }
+            if quit_after.is_some() {
+                player.play();
+            }
             let video = cx.new(|_| {
                 let mut view = VideoView::new(player);
                 view.set_crop(crop);

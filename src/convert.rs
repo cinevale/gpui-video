@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    ColorPrimaries, CpuFormat, CpuPlanes, DevicePixels, TransferFunction, VideoColor, VideoImage,
-    VideoSurface, YCbCrMatrix, YCbCrRange,
+    ColorPrimaries, CpuFormat, CpuPlanes, DevicePixels, Size, TransferFunction, VideoColor,
+    VideoImage, VideoSurface, YCbCrMatrix, YCbCrRange,
 };
 use lumina_video_core::colour::{self, ColourInfo};
 use lumina_video_core::video::{DecodedFrame, VideoFrame as LuminaFrame};
@@ -35,6 +35,9 @@ pub enum ConvertError {
     /// Planes missing, too short for the frame's size, or a stride narrower than a row.
     #[error("malformed frame: {0}")]
     Malformed(&'static str),
+    /// A hardware frame's dmabufs don't describe the frame (GPUI's check says why).
+    #[error("can't draw this hardware frame: {0}")]
+    DmaBuf(String),
 }
 
 /// The YUV→RGB matrix (ITU-R BT.601, BT.709, BT.2020 non-constant luminance).
@@ -236,7 +239,7 @@ impl VideoFrame {
         self.source.frame.as_macos_surface()
     }
 
-    /// The dmabuf planes to import with no copy (Linux hardware decoding; lumina has no producer yet).
+    /// The dmabuf planes to import with no copy (Linux hardware decoding with `Decoding::HardwareZeroCopy`).
     #[cfg(target_os = "linux")]
     #[must_use]
     pub fn dmabuf(&self) -> Option<&lumina_video_core::video::LinuxGpuSurface> {
@@ -251,18 +254,16 @@ impl VideoFrame {
     /// [`ConvertError::NoCpuPixels`] for a GPU-only frame, [`ConvertError::Malformed`] when the planes don't
     /// hold the frame's size.
     pub fn to_surface(&self) -> Result<VideoSurface, ConvertError> {
+        #[cfg(all(target_os = "linux", feature = "hwdec"))]
+        if let Some(surface) = self.dmabuf() {
+            return Ok(VideoSurface {
+                image: crate::dmabuf::image(surface, &self.source)?,
+                color: self.colour.video_color(),
+            });
+        }
         let planes = self.planes().ok_or(ConvertError::NoCpuPixels)?;
-        let (format, y, cb_cr) = to_cpu_planes(self.format, self.width, self.height, planes)?;
-        let pixels = |n: u32| {
-            i32::try_from(n)
-                .map(DevicePixels)
-                .map_err(|_| ConvertError::Malformed("frame too large"))
-        };
-        let size = gpui::size(pixels(self.width)?, pixels(self.height)?);
-        let planes = CpuPlanes::new(format, size, y.into(), cb_cr.into())
-            .map_err(|_| ConvertError::Malformed("planes don't match the frame size"))?;
         Ok(VideoSurface {
-            image: VideoImage::Cpu(planes),
+            image: VideoImage::Cpu(cpu_planes(self.format, self.width, self.height, planes)?),
             color: self.colour.video_color(),
         })
     }
@@ -450,6 +451,28 @@ fn plane_row(plane: Option<&Plane>, row: usize, len: usize) -> Result<&[u8], Con
 /// A little-endian 10-bit sample as P010: its value in the high bits. Out-of-range words (bad data) clamp.
 fn p010(sample: [u8; 2]) -> [u8; 2] {
     (u16::from_le_bytes(sample).min(1023) << 6).to_le_bytes()
+}
+
+/// 4:2:0 YUV planes repacked into GPUI's `CpuPlanes` (see [`to_cpu_planes`]).
+pub(crate) fn cpu_planes(
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    planes: &[Plane],
+) -> Result<CpuPlanes, ConvertError> {
+    let (format, y, cb_cr) = to_cpu_planes(format, width, height, planes)?;
+    CpuPlanes::new(format, gpui_size(width, height)?, y.into(), cb_cr.into())
+        .map_err(|_| ConvertError::Malformed("planes don't match the frame size"))
+}
+
+/// A frame size in GPUI's units.
+pub(crate) fn gpui_size(width: u32, height: u32) -> Result<Size<DevicePixels>, ConvertError> {
+    let pixels = |n: u32| {
+        i32::try_from(n)
+            .map(DevicePixels)
+            .map_err(|_| ConvertError::Malformed("frame too large"))
+    };
+    Ok(gpui::size(pixels(width)?, pixels(height)?))
 }
 
 /// Repacks 4:2:0 YUV planes tightly for GPUI's `CpuPlanes`: 8-bit as NV12, 10-bit as P010, giving (format, Y,

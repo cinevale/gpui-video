@@ -15,6 +15,9 @@ lumina-video-core = { git = "https://github.com/cinevale/lumina-video", rev = "1
 # features: the library needs no image decoders or platform.
 gpui = { git = "https://github.com/cinevale/gpui", rev = "b98c5b5b453e43ca18fbcb0531529b905a727f16", default-features = false }
 thiserror = "2"
+# Feature `hwdec`: hwmedia's VA-API backend for zero copy (see the feature). v0l/hwmedia at the rev lumina pins,
+# MIT/Apache-2.0, pure Rust (loads libva at run time); already built through lumina's hwmedia feature.
+hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "c5a68d5e9020c8129876209dbb353ccb5dd5ee01", optional = true }
 # Screenshots as PNG (VideoFrame::save_png). Already built into every gpui-video build through gpui (resvg,
 # tiny-skia); pure Rust, MIT/Apache-2.0.
 png = "0.18"
@@ -38,7 +41,9 @@ torrents = ["dep:librqbit", "dep:tokio", "dep:getrandom"]
 # Hardware decoding: lumina's hwmedia provider (v0l/hwmedia at the rev lumina pins, MIT/Apache-2.0, pure Rust; it loads
 # the drivers' libraries, libva or NVIDIA's, at run time) tries NVDEC, then VA-API, then V4L2 on Linux, with frames
 # copied to CPU memory. Streams it can't take (other codecs, 10-bit, no device) decode in software as before.
-hwdec = ["lumina-video-core/hwmedia"]
+# Zero copy names hwmedia's VA-API backend (`HardwareZeroCopy`), so hwmedia is a direct dependency too, at the rev
+# lumina pins (one copy is built).
+hwdec = ["lumina-video-core/hwmedia", "dep:hwmedia"]
 
 [build-dependencies]
 # Finds libass (subtitle rendering, linked by src/ass.rs) through pkg-config. Already a build dependency of

@@ -16,9 +16,14 @@ HLG to SDR (BT.2390, 203-nit white, 1000-nit peak assumed). Checked on Linux (wg
 H.264, HEVC 8 and 10-bit, VP9, AV1, MP4/WebM/MKV, BT.601 SD, PQ and HLG. Phase 3 adds the C++ player's rules:
 subtitles, paused-for-cache, recording, screenshots, crop and aspect, the RGBA fallback, and real-time pacing for
 clips without sound. Phase 4 (feature `torrents`) plays torrents while they download, through librqbit. Feature
-`hwdec` decodes H.264 and 8-bit HEVC on the GPU through lumina's hwmedia provider (NVDEC, then VA-API, then V4L2),
-frames copied to CPU memory; other streams decode in software as before, and `Player::decode_path` says which
-decoder runs. Not yet: hardware frames without a copy, request headers, Windows, macOS.
+`hwdec` decodes H.264 and 8-bit HEVC on the GPU through lumina's hwmedia provider: `Player::open_with(..,
+Decoding::Hardware)` (NVDEC, then VA-API, then V4L2) copies frames to CPU memory and works with any renderer;
+`Decoding::HardwareZeroCopy` (VA-API, Linux) hands GPUI the decoder's dmabufs, drawn with no copy by its wgpu
+renderer on Vulkan. `element::decoding_for(window)` picks zero copy only when the window's renderer imports dmabufs and
+runs on the decoder's GPU (on a laptop whose Vulkan default is another GPU, that's hardware with copies). Other streams
+(VP9, AV1, 10-bit) decode in software, `Player::open` stays software, and `Player::decode_path` says which decoder
+runs. Screenshots of zero-copy frames are refused (the pixels are only in the GPU's tiled memory). Not yet: request
+headers, Windows, macOS.
 
 What doesn't show right yet, and why:
 - HDR is shown tone mapped to SDR on every display (no HDR output yet), assuming a 1000-nit peak: the stream's
