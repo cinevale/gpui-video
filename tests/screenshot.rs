@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use common::{H264, YUVJ, media, open_muted, poll_until, run_tool};
-use gpui_video::ScreenshotError;
+use gpui_video::{DecodePath, ScreenshotError};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("gpui-video-shot-{}-{name}", std::process::id()));
@@ -15,10 +15,28 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// Saves the first frame of `name` and compares the PNG with `FFmpeg`'s conversion using `filter`.
-fn first_frame_matches(name: &str, filter: &str) {
+/// Saves the first frame of `name` and compares the PNG with `FFmpeg`'s conversion using `filter`, or
+/// `hardware_filter` when the GPU decoded it (feature `hwdec`).
+fn first_frame_matches(name: &str, filter: &str, hardware_filter: &str) {
     let Some(path) = media(name) else { return };
     let path = path.to_str().expect("UTF-8 media path").to_owned();
+    let mut player = open_muted(name).expect("present");
+    player.play();
+    let frames = poll_until(
+        &mut player,
+        Duration::from_secs(20),
+        "a first frame",
+        |_, f| !f.is_empty(),
+    );
+    player.pause();
+    let filter = if matches!(
+        player.decode_path().map(|p| p.path),
+        Some(DecodePath::Hardware { .. })
+    ) {
+        hardware_filter
+    } else {
+        filter
+    };
     let Some(theirs) = run_tool(
         "ffmpeg",
         &[
@@ -39,15 +57,6 @@ fn first_frame_matches(name: &str, filter: &str) {
     ) else {
         return;
     };
-    let mut player = open_muted(name).expect("present");
-    player.play();
-    let frames = poll_until(
-        &mut player,
-        Duration::from_secs(20),
-        "a first frame",
-        |_, f| !f.is_empty(),
-    );
-    player.pause();
     assert!(frames[0].pts < Duration::from_millis(100));
     let frame = player.current_frame().expect("a frame was shown");
     assert_eq!(frame.pts, frames.last().expect("frames").pts);
@@ -97,18 +106,18 @@ fn first_frame_matches(name: &str, filter: &str) {
 fn a_bt709_frame_saves_as_ffmpeg_converts_it() {
     // zscale, not swscale: swscale's fixed-point tables land 2 levels low on bright pixels (Y 219, Cb 129, Cr 136
     // is R 250.7 in BT.709; swscale says 249).
-    first_frame_matches(
-        H264,
-        "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,zscale=f=point:r=full:d=none,format=rgb24",
-    );
+    let bt709 = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,zscale=f=point:r=full:d=none,format=rgb24";
+    first_frame_matches(H264, bt709, bt709);
 }
 
 #[test]
 fn an_rgba_frame_saves_as_lumina_made_it() {
-    // lumina's RGBA fallback uses swscale's default BT.601 (see formats.rs).
+    // lumina's RGBA fallback uses swscale's default BT.601 (see formats.rs); the hardware decoder's NV12 is
+    // converted with the stream's own BT.709, full range.
     first_frame_matches(
         YUVJ,
         "scale=in_color_matrix=bt601:in_range=pc:out_range=pc:flags=bilinear",
+        "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=pc,zscale=f=point:r=full:d=none,format=rgb24",
     );
 }
 

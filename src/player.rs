@@ -16,6 +16,7 @@ use lumina_video_core::media_backend::{StreamKind, default_providers};
 use lumina_video_core::player::CorePlayer;
 use lumina_video_core::video::{VideoFrame as LuminaFrame, VideoState};
 
+pub use lumina_video_core::decode_path::{DecodePath, DecodePathInfo, DecodePathReason};
 pub use lumina_video_core::media_info::AudioTrack;
 
 use crate::convert::{Colour, ConvertError, VideoFrame};
@@ -466,6 +467,13 @@ impl Player {
     #[must_use]
     pub fn duration(&self) -> Option<Duration> {
         self.core.duration()
+    }
+
+    /// Which decoder decodes the video (hardware, naming the backend, or software, and why), once opened. With
+    /// the `hwdec` feature, a stream the hardware can't take, or a hardware decoder that fails, decodes in software.
+    #[must_use]
+    pub fn decode_path(&self) -> Option<DecodePathInfo> {
+        self.core.decode_path()
     }
 
     /// The video's size in pixels, once known.

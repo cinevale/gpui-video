@@ -63,6 +63,7 @@ fn report(video: &VideoView, opened: Instant, played_for: Duration) {
     if let Some(error) = video.error() {
         println!("error: {error}");
     }
+    println!("decoded by: {:?}", player.decode_path());
     let first = stats.first_frame_at.map(|t| t.duration_since(opened));
     println!("time to first frame: {first:.1?} (from Player::open)");
     if let (Some(a), Some(b)) = (stats.first_pts, stats.last_pts) {

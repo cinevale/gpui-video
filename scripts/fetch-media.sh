@@ -20,6 +20,8 @@
 #   bbb-1080p-hlg-10s.mp4    HEVC Main 10, BT.2020 + ARIB STD-B67 (HLG)
 #   bbb-720p-yuvj420p-10s.mp4 1280x720 H.264 in full-range "JPEG" yuvj420p, as many phone and screen recordings
 #                            are (lumina decodes it to RGBA)
+#   bbb-2160p-hevc-10s.mp4   3840x2160 HEVC Main (8-bit), BT.709 limited range, tagged (hardware decoding measurements)
+#   bbb-1080p-h264-2min.mp4  2 min stream copy of the release from 2:00, like the 30 s cut (timing drift check)
 #   bbb-1080p-tracks-30s.mkv the H.264 cut remuxed to Matroska with both audio tracks and two subtitle tracks
 #                            written by this script (SRT English, ASS French; the subtitle text is ours, CC0)
 #
@@ -111,6 +113,13 @@ derive bbb-1080p-hlg-10s.mp4 "${cut[@]}" \
     "${x265_10[@]}" \
     -x265-params "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited:log-level=error" \
     -color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -color_range tv
+# For hardware decoding measurements: 4K HEVC 8-bit SDR (VA-API at the pinned hwmedia decodes 8-bit HEVC only), and
+# two minutes of the release (stream copy) to check timing doesn't drift.
+derive bbb-2160p-hevc-10s.mp4 "${cut[@]}" -vf "scale=3840:2160:flags=spline" \
+    -c:v libx265 -preset ultrafast -crf 18 -pix_fmt yuv420p -tag:v hvc1 \
+    -x265-params "colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited:log-level=error" \
+    -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv
+derive bbb-1080p-h264-2min.mp4 -ss 120 -i "$bbb" -t 120 -map 0 -c copy
 derive bbb-720p-yuvj420p-10s.mp4 "${cut[@]}" \
     -vf "scale=1280:720:in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=pc,format=yuvj420p" \
     -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuvj420p \
