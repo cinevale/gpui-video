@@ -10,6 +10,8 @@
 //! as SDR, looking washed out), the primaries (BT.2020 shows as BT.709, undersaturated), more than 8 bits, and HDR
 //! metadata.
 
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
