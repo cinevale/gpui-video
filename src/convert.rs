@@ -292,6 +292,117 @@ impl VideoFrame {
         }
         Ok(bgra)
     }
+
+    /// The frame as packed 8-bit RGB, for screenshots: YUV converted with the frame's matrix and range (chroma from
+    /// the nearest sample, 10-bit rounded to 8 first), RGBA with its alpha dropped. A CPU pass over the frame.
+    ///
+    /// # Errors
+    /// As [`VideoFrame::to_surface`].
+    #[allow(
+        clippy::many_single_char_names,
+        reason = "y, r, g, b, w: the standard names in YUV maths"
+    )]
+    pub fn to_rgb(&self) -> Result<Vec<u8>, ConvertError> {
+        if is_rgba(self.format) {
+            let bgra = self.to_bgra()?;
+            return Ok(bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|&[b, g, r, _]| [r, g, b])
+                .collect());
+        }
+        let planes = self.planes().ok_or(ConvertError::NoCpuPixels)?;
+        let (y, cb_cr) = to_nv12(self.format, self.width, self.height, planes)?;
+        let (kr, kb) = match self.colour.matrix {
+            Matrix::Bt601 => (0.299, 0.114),
+            Matrix::Bt709 => (0.2126, 0.0722),
+            Matrix::Bt2020 => (0.2627, 0.0593),
+        };
+        let (black, luma_scale, chroma_scale) = match self.colour.range {
+            Range::Limited => (16.0, 255.0 / 219.0, 255.0 / 224.0),
+            Range::Full => (0.0, 1.0, 1.0),
+        };
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "rounded and clamped to 0..=255 first"
+        )]
+        let byte = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+        let w = self.width as usize;
+        // to_nv12 returned exactly w * h luma bytes and one Cb Cr pair per 2x2 block, so the chunks line up.
+        let chroma_rows: Vec<&[[u8; 2]]> = cb_cr.as_chunks::<2>().0.chunks(w.div_ceil(2)).collect();
+        let mut rgb = Vec::with_capacity(y.len() * 3);
+        for (row, luma_row) in y.chunks(w).enumerate() {
+            let chroma = chroma_rows.get(row / 2).copied().unwrap_or_default();
+            for (col, &luma) in luma_row.iter().enumerate() {
+                let [cb, cr] = chroma.get(col / 2).copied().unwrap_or([128, 128]);
+                let luma = (f32::from(luma) - black) * luma_scale;
+                let (cb, cr) = (
+                    (f32::from(cb) - 128.0) * chroma_scale,
+                    (f32::from(cr) - 128.0) * chroma_scale,
+                );
+                let r = luma + 2.0 * (1.0 - kr) * cr;
+                let b = luma + 2.0 * (1.0 - kb) * cb;
+                let g = (luma - kr * r - kb * b) / (1.0 - kr - kb);
+                rgb.extend([byte(r), byte(g), byte(b)]);
+            }
+        }
+        Ok(rgb)
+    }
+
+    /// Saves the frame as a PNG at `path` (mpv's `screenshot-to-file`), replacing what's there: written beside it
+    /// as `<path>.part`, synced, then renamed, so `path` is never a half-written picture. Blocking (a conversion,
+    /// an encode and a write): call it off the UI thread.
+    ///
+    /// # Errors
+    /// [`ScreenshotError`] when the frame can't be converted or the file can't be written.
+    pub fn save_png(&self, path: &std::path::Path) -> Result<(), ScreenshotError> {
+        let rgb = self.to_rgb()?;
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, self.width, self.height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| ScreenshotError::Encode(e.to_string()))?;
+        writer
+            .write_image_data(&rgb)
+            .map_err(|e| ScreenshotError::Encode(e.to_string()))?;
+        writer
+            .finish()
+            .map_err(|e| ScreenshotError::Encode(e.to_string()))?;
+        let mut part = path.as_os_str().to_owned();
+        part.push(".part");
+        let part = std::path::PathBuf::from(part);
+        let written = (|| {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&part)?;
+            file.write_all(&png)?;
+            file.sync_all()?;
+            std::fs::rename(&part, path)
+        })();
+        if let Err(e) = written {
+            // Only our own .part file; a failure removing it leaves it for the next screenshot to replace.
+            let _ = std::fs::remove_file(&part);
+            return Err(ScreenshotError::Write(e.to_string()));
+        }
+        Ok(())
+    }
+}
+
+/// Why a screenshot wasn't saved.
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+pub enum ScreenshotError {
+    /// The frame couldn't be read as pixels.
+    #[error(transparent)]
+    Frame(#[from] ConvertError),
+    /// The PNG encoder failed.
+    #[error("couldn't encode the picture: {0}")]
+    Encode(String),
+    /// The file couldn't be written.
+    #[error("couldn't save the picture: {0}")]
+    Write(String),
 }
 
 fn is_rgba(format: PixelFormat) -> bool {
@@ -544,6 +655,24 @@ mod tests {
             VideoFrame::from_lumina(source, LIMITED_709).err(),
             Some(ConvertError::UnsupportedFormat(PixelFormat::Rgb24))
         );
+    }
+
+    #[test]
+    fn rgb_follows_the_range_and_matrix() {
+        // Black and white in limited range, and pure red (BT.709: Y 63, Cb 102, Cr 240).
+        let i420 = vec![
+            plane(vec![16, 235, 63, 63], 2),
+            plane(vec![102], 1),
+            plane(vec![240], 1),
+        ];
+        let cpu = CpuFrame::new(PixelFormat::Yuv420p, 2, 2, i420);
+        let source = Arc::new(LuminaFrame::new(Duration::ZERO, DecodedFrame::Cpu(cpu)));
+        let frame = VideoFrame::from_lumina(source, LIMITED_709).expect("yuv");
+        let rgb = frame.to_rgb().expect("converts");
+        // The shared chroma is red's, so black and white come out tinted; red itself is within a level.
+        assert_eq!(rgb.len(), 12);
+        let red = &rgb[6..9];
+        assert!(red[0] >= 254 && red[1] <= 1 && red[2] <= 1, "{red:?}");
     }
 
     #[test]

@@ -98,6 +98,7 @@ pub struct Player {
     held: Option<Arc<LuminaFrame>>,
     // Where the last seek goes, until a frame from there arrives: earlier frames are from before it.
     seek_target: Option<Duration>,
+    last_frame: Option<VideoFrame>,
 }
 
 impl Player {
@@ -144,6 +145,7 @@ impl Player {
             clock: None,
             held: None,
             seek_target: None,
+            last_frame: None,
         })
     }
 
@@ -203,7 +205,16 @@ impl Player {
         }
         self.shown = Some(frame.pts);
         let colour = self.colour();
-        Ok(Some(VideoFrame::from_lumina(frame, colour)?))
+        let frame = VideoFrame::from_lumina(frame, colour)?;
+        self.last_frame = Some(frame.clone());
+        Ok(Some(frame))
+    }
+
+    /// The frame shown last (or `None` before the first): for a screenshot with [`VideoFrame::save_png`], run off
+    /// the UI thread. Shares the pixels; holding it keeps that one frame's memory alive.
+    #[must_use]
+    pub fn current_frame(&self) -> Option<VideoFrame> {
+        self.last_frame.clone()
     }
 
     /// Whether `frame` is due now. With sound, lumina's audio clock decides. Without it, lumina's scheduler runs

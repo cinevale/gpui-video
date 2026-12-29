@@ -15,6 +15,9 @@ lumina-video-core = { git = "https://github.com/lumina-video/lumina-video", rev 
 # features: the library needs no image decoders or platform.
 gpui = { git = "https://github.com/cinevale/gpui", rev = "24f409c8259d729aebbd3c1d3a834ee687e7843c", default-features = false }
 thiserror = "2"
+# Screenshots as PNG (VideoFrame::save_png). Already built into every gpui-video build through gpui (resvg,
+# tiny-skia); pure Rust, MIT/Apache-2.0.
+png = "0.18"
 
 [dev-dependencies]
 # Opens a real window for examples/play.rs: the platform backend (X11 and Wayland on Linux).
