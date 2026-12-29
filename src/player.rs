@@ -116,8 +116,10 @@ impl Player {
         core.init_decoder();
         let probe_cancel = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&probe_cancel);
-        // shortcut: the colour tags come from a second demuxer open (lumina keeps its decoder, and `colour()`, to
-        // itself in CorePlayer::new; with_decoder would lose its audio thread), until lumina passes colour out.
+        // shortcut: the colour tags come from a second, demux-only open, until lumina hands colour out with frames.
+        // The decoder that knows them (MediaVideoDecoder::colour, media_decoder.rs:539) is opened and owned inside
+        // CorePlayer's init thread (player.rs:369-376); opening it ourselves and passing it to with_decoder
+        // (player.rs:230) leaves audio_thread None (:263), which play/pause/seek/tracks/speed drive (:593-1017).
         let probe = std::thread::Builder::new()
             .name("gpui-video colour probe".into())
             .spawn(move || probe_colour(&url, cancel))
@@ -149,6 +151,15 @@ impl Player {
             self.on_opened();
         }
         if matches!(self.core.state(), VideoState::Error(_)) {
+            return Ok(None);
+        }
+        // Frames wait for the colour probe (a demux-only open, normally done before lumina's decoder), so none is
+        // drawn with the guessed colour. A probe that fails ends at once and leaves the guess.
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(|probe| !probe.is_finished())
+        {
             return Ok(None);
         }
         self.core.sync_metadata_from_decode_thread();
