@@ -8,6 +8,6 @@ pub mod convert;
 pub mod element;
 pub mod player;
 
-pub use convert::VideoFrame;
+pub use convert::{ScreenshotError, VideoFrame};
 pub use element::VideoView;
 pub use player::{Player, PlayerError, Source, State};
