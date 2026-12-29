@@ -1,14 +1,22 @@
 //! `VideoView`: a GPUI view that owns a [`Player`] and draws its frames.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, IntoElement, ObjectFit, ParentElement, Render, Styled, VideoSurface, Window, canvas,
-    div,
+    Context, Corners, ImageFrame, IntoElement, ObjectFit, ParentElement, Render, RenderImage,
+    Styled, VideoSurface, Window, canvas, div,
 };
 
 use crate::convert::VideoFrame;
 use crate::player::{Player, State};
+
+/// The picture being shown: a YUV surface, or a BGRA image for the RGBA frames lumina makes of other formats.
+#[derive(Clone)]
+enum Picture {
+    Surface(VideoSurface),
+    Image(Arc<RenderImage>),
+}
 
 /// Counters for measuring playback in the view (frames shown and the cost of preparing them).
 #[derive(Debug, Clone, Copy, Default)]
@@ -33,7 +41,8 @@ pub struct Stats {
 
 /// A player drawn into a GPUI window with `surface()`, scaled to fit with its aspect ratio kept (black bars).
 ///
-/// Every repaint polls the player; a new frame is repacked once into a [`VideoSurface`] and kept, so a repaint
+/// Every repaint polls the player; a new frame is repacked once into a [`VideoSurface`] (RGBA frames, which lumina
+/// makes of 4:2:2, 4:4:4, 12-bit and full-range video, into a BGRA image instead) and kept, so a repaint
 /// without a new frame draws a clone of it (GPUI then doesn't upload it again). While the player is opening or
 /// playing, it asks GPUI for the next frame.
 ///
@@ -42,7 +51,7 @@ pub struct Stats {
 /// turn instead of skipping, so the picture falls behind the sound (seen with 30 fps media under Xvfb).
 pub struct VideoView {
     player: Player,
-    frame: Option<VideoSurface>,
+    frame: Option<Picture>,
     // A seek while paused: keep polling until its frame arrives.
     awaiting_frame: bool,
     error: Option<String>,
@@ -86,9 +95,24 @@ impl VideoView {
         self.stats
     }
 
-    fn show(&mut self, frame: &VideoFrame) -> Result<(), String> {
+    /// Prepares `frame` for drawing; an image it replaces goes back in `replaced`, to drop from GPUI's atlas.
+    fn show(
+        &mut self,
+        frame: &VideoFrame,
+        replaced: &mut Option<Arc<RenderImage>>,
+    ) -> Result<(), String> {
         let started = Instant::now();
-        self.frame = Some(frame.to_surface().map_err(|e| e.to_string())?);
+        let picture = if frame.format.is_yuv() {
+            Picture::Surface(frame.to_surface().map_err(|e| e.to_string())?)
+        } else {
+            let bgra = frame.to_bgra().map_err(|e| e.to_string())?;
+            let image = ImageFrame::from_bgra(frame.width, frame.height, bgra, Duration::ZERO)
+                .map_err(|e| e.to_string())?;
+            Picture::Image(Arc::new(RenderImage::from_frames([image])))
+        };
+        if let Some(Picture::Image(old)) = self.frame.replace(picture) {
+            *replaced = Some(old);
+        }
         let spent = started.elapsed();
         let stats = &mut self.stats;
         let now = Instant::now();
@@ -106,14 +130,21 @@ impl VideoView {
 }
 
 impl Render for VideoView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut replaced = None;
         match self.player.poll() {
             Ok(Some(frame)) => {
                 self.awaiting_frame = false;
-                self.error = self.show(&frame).err();
+                self.error = self.show(&frame, &mut replaced).err();
             }
             Ok(None) => {}
             Err(e) => self.error = Some(e.to_string()),
+        }
+        // Each RGBA frame is a new image in GPUI's sprite atlas: free the one it replaced.
+        // shortcut: the last image stays in the atlas after the view is dropped (Drop has no window), until the
+        // window closes; free it there if views come and go in a long-lived window.
+        if let Some(old) = replaced {
+            cx.drop_image(old, Some(window));
         }
         let state = self.player.state();
         if matches!(state, State::Opening | State::Playing | State::Buffering)
@@ -128,11 +159,18 @@ impl Render for VideoView {
         div().size_full().bg(gpui::black()).child(
             canvas(
                 |_, _, _| {},
-                move |bounds, (), window, _| {
-                    if let Some(frame) = frame {
-                        let fitted = ObjectFit::Contain.get_bounds(bounds, frame.size());
-                        window.paint_surface(fitted, frame);
+                move |bounds, (), window, _| match frame {
+                    Some(Picture::Surface(surface)) => {
+                        let fitted = ObjectFit::Contain.get_bounds(bounds, surface.size());
+                        window.paint_surface(fitted, surface);
                     }
+                    Some(Picture::Image(image)) => {
+                        let fitted = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+                        // An image the atlas can't take is skipped; the next frame tries again.
+                        let _ =
+                            window.paint_image(fitted, fitted, Corners::default(), image, 0, false);
+                    }
+                    None => {}
                 },
             )
             .size_full(),

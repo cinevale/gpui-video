@@ -17,6 +17,7 @@ pub const HEVC_10BIT: &str = "bbb-1080p-hevc10-10s.mp4";
 pub const PQ: &str = "bbb-2160p-pq-10s.mp4";
 pub const HLG: &str = "bbb-1080p-hlg-10s.mp4";
 pub const MKV: &str = "bbb-1080p-tracks-30s.mkv";
+pub const YUVJ: &str = "bbb-720p-yuvj420p-10s.mp4";
 
 /// A reference file from `$CINEVALE_MEDIA` (default `~/.cache/cinevale-media`), or `None` after saying why the test
 /// is skipped.

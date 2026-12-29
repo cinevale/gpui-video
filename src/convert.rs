@@ -3,7 +3,8 @@
 //! A [`VideoFrame`] is a presentation time, its size and format, the colour it was encoded in, and its pixels as
 //! either CPU planes or a GPU surface (an `IOSurface` on macOS, dmabuf planes on Linux), borrowed from lumina's
 //! decoded frame without a copy. [`VideoFrame::to_surface`] turns CPU frames into the tightly packed 8-bit NV12
-//! planes GPUI's renderer draws, tagged with the matrix and range from [`Colour`].
+//! planes GPUI's renderer draws, tagged with the matrix and range from [`Colour`]. The RGBA frames lumina makes of
+//! other formats go to GPUI's image path instead, as BGRA ([`VideoFrame::to_bgra`]).
 //!
 //! What `VideoSurface` can't carry yet (GPUI fork step 5): the transfer (PQ and HLG frames show their code values
 //! as SDR, looking washed out), the primaries (BT.2020 shows as BT.709, undersaturated), more than 8 bits, and HDR
@@ -23,13 +24,8 @@ pub use lumina_video_core::video::{PixelFormat, Plane};
 /// Why a frame couldn't be described or converted.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum ConvertError {
-    /// Not 4:2:0 YUV. lumina hands out RGBA for any decoder output other than 8/10-bit 4:2:0 (4:2:2, 4:4:4,
-    /// 12-bit, full-range "yuvj" streams; `ffmpeg_media.rs:744-771` at the pinned rev), and GPUI's
-    /// `VideoSurface` takes YUV only.
-    #[error(
-        "can't show {0:?} frames: lumina converts video that isn't 4:2:0 YUV (4:2:2, 4:4:4, 12-bit, full-range \
-         JPEG-style) to RGB, and the renderer takes YUV only"
-    )]
+    /// Neither 4:2:0 YUV nor 8-bit RGBA/BGRA.
+    #[error("can't show {0:?} frames")]
     UnsupportedFormat(PixelFormat),
     /// A GPU surface with no CPU copy, asked for CPU pixels.
     #[error("the frame is a GPU surface with no CPU copy")]
@@ -187,10 +183,10 @@ impl VideoFrame {
     /// Describes a lumina frame, sharing its pixels.
     ///
     /// # Errors
-    /// [`ConvertError::UnsupportedFormat`] for formats other than NV12, I420, P010 and 10-bit I420.
+    /// [`ConvertError::UnsupportedFormat`] for formats other than NV12, I420, P010, 10-bit I420, RGBA and BGRA.
     pub fn from_lumina(source: Arc<LuminaFrame>, colour: Colour) -> Result<Self, ConvertError> {
         let format = source.frame.format();
-        if !format.is_yuv() {
+        if !format.is_yuv() && !is_rgba(format) {
             return Err(ConvertError::UnsupportedFormat(format));
         }
         let (width, height) = source.dimensions();
@@ -259,6 +255,47 @@ impl VideoFrame {
             color: self.colour.video_color(),
         })
     }
+
+    /// An RGBA or BGRA frame as tightly packed BGRA, for GPUI's image path. lumina turns decoder output that
+    /// isn't 8/10-bit 4:2:0 (4:2:2, 4:4:4, 12-bit, full-range "yuvj" H.264; `ffmpeg_media.rs:744-771` at the
+    /// pinned rev) into RGBA, which `VideoSurface` can't carry.
+    ///
+    /// # Errors
+    /// [`ConvertError::UnsupportedFormat`] for YUV frames (use [`VideoFrame::to_surface`]),
+    /// [`ConvertError::NoCpuPixels`] or [`ConvertError::Malformed`] as for `to_surface`.
+    pub fn to_bgra(&self) -> Result<Vec<u8>, ConvertError> {
+        if !is_rgba(self.format) {
+            return Err(ConvertError::UnsupportedFormat(self.format));
+        }
+        let planes = self.planes().ok_or(ConvertError::NoCpuPixels)?;
+        let (w, h) = (self.width as usize, self.height as usize);
+        let row_len = w
+            .checked_mul(4)
+            .ok_or(ConvertError::Malformed("frame too large"))?;
+        if h == 0 || row_len == 0 {
+            return Err(ConvertError::Malformed("zero width or height"));
+        }
+        plane_row(planes.first(), h - 1, row_len)?;
+        let mut bgra = Vec::with_capacity(row_len * h);
+        for row in 0..h {
+            let row = plane_row(planes.first(), row, row_len)?;
+            if self.format == PixelFormat::Bgra {
+                bgra.extend_from_slice(row);
+            } else {
+                bgra.extend(
+                    row.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .flat_map(|&[r, g, b, a]| [b, g, r, a]),
+                );
+            }
+        }
+        Ok(bgra)
+    }
+}
+
+fn is_rgba(format: PixelFormat) -> bool {
+    matches!(format, PixelFormat::Rgba | PixelFormat::Bgra)
 }
 
 /// `len` bytes of row `row` of a plane, or an error if the plane doesn't hold them.
@@ -487,11 +524,25 @@ mod tests {
         assert_eq!(surface.clone(), surface);
         assert_ne!(frame.to_surface().expect("cpu"), surface);
 
-        let rgba = CpuFrame::new(PixelFormat::Rgba, 1, 1, vec![plane(vec![0; 4], 4)]);
+        let rgba = CpuFrame::new(
+            PixelFormat::Rgba,
+            2,
+            1,
+            vec![plane(vec![1, 2, 3, 4, 5, 6, 7, 8, 0xAA], 9)],
+        );
         let source = Arc::new(LuminaFrame::new(Duration::ZERO, DecodedFrame::Cpu(rgba)));
+        let frame =
+            VideoFrame::from_lumina(source, LIMITED_709).expect("RGBA is drawn as an image");
+        assert_eq!(frame.to_bgra(), Ok(vec![3, 2, 1, 4, 7, 6, 5, 8]));
+        assert_eq!(
+            frame.to_surface().err(),
+            Some(ConvertError::UnsupportedFormat(PixelFormat::Rgba))
+        );
+        let rgb = CpuFrame::new(PixelFormat::Rgb24, 1, 1, vec![plane(vec![0; 3], 3)]);
+        let source = Arc::new(LuminaFrame::new(Duration::ZERO, DecodedFrame::Cpu(rgb)));
         assert_eq!(
             VideoFrame::from_lumina(source, LIMITED_709).err(),
-            Some(ConvertError::UnsupportedFormat(PixelFormat::Rgba))
+            Some(ConvertError::UnsupportedFormat(PixelFormat::Rgb24))
         );
     }
 
