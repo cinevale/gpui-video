@@ -1,0 +1,24 @@
+[package]
+name = "gpui-video"
+version = "0.1.0"
+edition = "2024"
+description = "Video playback for GPUI: Cinevale's glue between lumina-video and GPUI's renderer"
+license = "GPL-3.0-only"
+repository = "https://github.com/cinevale/gpui-video"
+publish = false
+
+[dependencies]
+
+# The AGENTS.md section 4 lint floor; allow a lint only per item, with a reason.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+unimplemented = "deny"
+cast_possible_truncation = "deny"
