@@ -25,6 +25,10 @@ use crate::subtitles::{SubtitleError, SubtitleImage, SubtitleTrack, Subtitles};
 /// Lowest and highest playback speed lumina accepts.
 pub const SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.25..=4.0;
 
+/// How long playback goes without a frame to show (decoder not at the end) before it counts as paused for cache.
+/// Longer than a local decoder's worst refill after a seek under load, so local files don't flicker into it.
+pub const STALL: Duration = Duration::from_millis(500);
+
 /// What to play.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -113,6 +117,9 @@ pub struct Player {
     // frame lumina handed out before it was due on it. Restarted by play, pause, seek and speed changes.
     clock: Option<(Instant, Duration, f32)>,
     held: Option<Arc<LuminaFrame>>,
+    // Since when playback has had no frame to show and the decoder isn't at the end: past `STALL`, the player is
+    // paused for cache (lumina's Linux decoder never says so, see `state`).
+    starved: Option<Instant>,
     // Where the last seek goes, until a frame from there arrives: earlier frames are from before it.
     seek_target: Option<Duration>,
     last_frame: Option<VideoFrame>,
@@ -170,6 +177,7 @@ impl Player {
             shown: None,
             ended: false,
             clock: None,
+            starved: None,
             held: None,
             seek_target: None,
             last_frame: None,
@@ -209,9 +217,20 @@ impl Player {
             let Some(frame) = self.held.take().or_else(|| self.core.poll_new_frame()) else {
                 if self.core.is_eos() && self.core.is_queue_empty() {
                     self.ended = true;
+                } else if self.core.is_queue_empty() {
+                    self.starved.get_or_insert_with(Instant::now);
                 }
                 return Ok(None);
             };
+            // Back from a stall: our clock for silent sources starts again from this frame instead of rushing
+            // through the frames it "missed" (lumina's audio clock stops by itself while data is missing).
+            if self
+                .starved
+                .take()
+                .is_some_and(|since| since.elapsed() >= STALL)
+            {
+                self.clock = None;
+            }
             // lumina's seeks are exact (media_decoder.rs:864-868), so an earlier frame was decoded before the seek
             // reached its decode thread, and left the queue before the thread flushed it. Its scheduler started
             // its clock on that frame (frame_queue.rs:2490-2512): restart it for the next one.
@@ -326,6 +345,7 @@ impl Player {
             self.seek(self.start_or_zero());
         }
         self.clock = None;
+        self.starved = None;
         self.core.play();
     }
 
@@ -337,6 +357,7 @@ impl Player {
     pub fn pause(&mut self) {
         self.pending_play = false;
         self.clock = None;
+        self.starved = None;
         self.core.pause();
     }
 
@@ -358,6 +379,7 @@ impl Player {
         self.ended = false;
         self.held = None;
         self.clock = None;
+        self.starved = None;
         self.core.seek(position);
         self.seek_target = Some(position);
         self.shown = Some(position);
@@ -373,6 +395,7 @@ impl Player {
             return Err(PlayerError::InvalidSpeed(speed));
         }
         self.clock = None;
+        self.starved = None;
         self.core.set_speed(speed);
         Ok(())
     }
@@ -429,9 +452,10 @@ impl Player {
 
     /// Where playback stands.
     ///
-    /// lumina never enters `Buffering` today (it reports `buffering_percent` and audio stalls instead), so
-    /// [`State::Buffering`] here means playing with less than a full read-ahead or a stalled audio clock; there is
-    /// no "paused for cache" yet.
+    /// [`State::Buffering`] is mpv's `paused-for-cache`: playing, but with no frame to show for [`STALL`] (the
+    /// decoder is waiting for data), or with lumina reporting a short read-ahead or a stalled audio clock. lumina's
+    /// Linux decoder never enters `Buffering` and always reports 100 % (`MediaVideoDecoder` keeps the default
+    /// `buffering_percent`, video.rs:1210), so the frame queue running dry is what we watch.
     #[must_use]
     pub fn state(&self) -> State {
         if self.ended {
@@ -447,7 +471,10 @@ impl Player {
                 }
             }
             VideoState::Playing { .. } | VideoState::Buffering { .. } => {
-                if self.core.buffering_percent() < 100 || self.core.is_audio_stall() {
+                if self.core.buffering_percent() < 100
+                    || self.core.is_audio_stall()
+                    || self.starved.is_some_and(|since| since.elapsed() >= STALL)
+                {
                     State::Buffering
                 } else {
                     State::Playing
