@@ -83,6 +83,37 @@ fn hevc_plays() {
     assert_eq!(player.position(), frames[29].pts);
 }
 
+/// Regression: a clip without sound ran ~330 ms ahead of the wall clock after every play (lumina hands such frames
+/// out early; `Player::due` has the details), which a 2 s window saw as playing 16% fast. Two stretches with a
+/// pause between, since each play re-anchored lumina's pacing.
+#[test]
+fn a_silent_clip_plays_in_real_time() {
+    let Some(mut player) = open_muted(HEVC) else {
+        return;
+    };
+    for stretch in 0..2 {
+        player.play();
+        let mut start = None;
+        let frames = poll_until(&mut player, OPEN, "2 s of playback", |_, frames| {
+            let Some(first) = frames.first() else {
+                return false;
+            };
+            let (at, _) = *start.get_or_insert((Instant::now(), first.pts));
+            at.elapsed() >= Duration::from_secs(2)
+        });
+        let (at, first) = start.expect("a first frame");
+        let wall = at.elapsed();
+        let media = frames.last().expect("frames").pts.saturating_sub(first);
+        eprintln!("stretch {stretch}: {media:?} of media in {wall:?}");
+        // Two frames at 30 fps, plus the 4 ms poll.
+        assert!(
+            media.abs_diff(wall) <= Duration::from_millis(70),
+            "stretch {stretch}: {media:?} of media in {wall:?} of wall time"
+        );
+        player.pause();
+    }
+}
+
 #[test]
 fn seek_lands_near_the_target() {
     let Some(mut player) = open_muted(H264) else {
