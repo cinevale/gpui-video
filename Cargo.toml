@@ -11,7 +11,13 @@ publish = false
 # Pinned by exact rev (AGENTS.md section 3). lumina decodes, plays audio and paces frames; default features
 # (ffmpeg, device-audio) are the ones the player needs.
 lumina-video-core = { git = "https://github.com/lumina-video/lumina-video", rev = "0ec8e0693f00ec8990343dd94b69a4b6524defc2" }
+# Our GPUI fork: the element draws into it. No default features: the library needs no image decoders or platform.
+gpui = { git = "https://github.com/cinevale/gpui", rev = "45bdc81d23bcf18bde4ad74aa8cbccc007b43765", default-features = false }
 thiserror = "2"
+
+[dev-dependencies]
+# Opens a real window for examples/play.rs: the platform backend (X11 and Wayland on Linux).
+gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "45bdc81d23bcf18bde4ad74aa8cbccc007b43765", default-features = false, features = ["x11", "wayland"] }
 
 # The AGENTS.md section 4 lint floor; allow a lint only per item, with a reason.
 [lints.rust]
