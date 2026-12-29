@@ -264,18 +264,20 @@ impl Render for VideoView {
     }
 }
 
-/// Where a subtitle image goes: its place in its canvas, scaled onto the area the picture is shown in.
+/// Where a subtitle image goes: its canvas scaled to the height of the area the picture is shown in, its shape
+/// kept and centred across, as mpv letter-boxes bitmap subtitles (`osd_rescale_bitmaps` with a negative
+/// `compensate_par`), so a crop or aspect change doesn't squash them. Text canvases already have the area's shape.
 fn place(shown: Bounds<Pixels>, image: &SubtitleImage) -> Bounds<Pixels> {
     #[allow(clippy::cast_precision_loss, reason = "picture sizes are exact in f32")]
     let f = |v: u32| v as f32;
-    let sx = f32::from(shown.size.width) / f(image.canvas.0.max(1));
-    let sy = f32::from(shown.size.height) / f(image.canvas.1.max(1));
+    let scale = f32::from(shown.size.height) / f(image.canvas.1.max(1));
+    let left = (f32::from(shown.size.width) - f(image.canvas.0) * scale) / 2.0;
     Bounds {
         origin: point(
-            shown.origin.x + px(f(image.x) * sx),
-            shown.origin.y + px(f(image.y) * sy),
+            shown.origin.x + px(left + f(image.x) * scale),
+            shown.origin.y + px(f(image.y) * scale),
         ),
-        size: size(px(f(image.width) * sx), px(f(image.height) * sy)),
+        size: size(px(f(image.width) * scale), px(f(image.height) * scale)),
     }
 }
 
@@ -347,6 +349,33 @@ mod tests {
         ]
         .iter()
         .all(|&(p, q)| (n(p) - n(q)).abs() < 0.01)
+    }
+
+    #[test]
+    fn subtitles_keep_their_shape_in_a_cropped_picture() {
+        let image = |x, y, width, height, canvas| SubtitleImage {
+            width,
+            height,
+            x,
+            y,
+            canvas,
+            bgra: Arc::from([]),
+        };
+        // A 1920x1080 bitmap canvas in a 4:3 crop shown at 960x720 from x=160: scaled by 720/1080, centred.
+        let shown = rect(160.0, 0.0, 960.0, 720.0);
+        let placed = place(shown, &image(660, 900, 600, 90, (1920, 1080)));
+        let s = 720.0 / 1080.0;
+        let left = 160.0 + (960.0 - 1920.0 * s) / 2.0;
+        assert!(
+            close(
+                placed,
+                rect(left + 660.0 * s, 900.0 * s, 600.0 * s, 90.0 * s)
+            ),
+            "{placed:?}"
+        );
+        // Text is rendered at the shown size (here at scale 2): it lands where it was drawn, unscaled.
+        let placed = place(shown, &image(100, 1300, 800, 80, (1920, 1440)));
+        assert!(close(placed, rect(210.0, 650.0, 400.0, 40.0)), "{placed:?}");
     }
 
     #[test]

@@ -47,6 +47,7 @@ unsafe extern "C" {
     fn ass_renderer_done(renderer: *mut AssRenderer);
     fn ass_set_frame_size(renderer: *mut AssRenderer, w: c_int, h: c_int);
     fn ass_set_storage_size(renderer: *mut AssRenderer, w: c_int, h: c_int);
+    fn ass_set_pixel_aspect(renderer: *mut AssRenderer, par: f64);
     fn ass_set_fonts(
         renderer: *mut AssRenderer,
         default_font: *const c_char,
@@ -172,6 +173,9 @@ impl Ass {
         let images = unsafe {
             ass_set_frame_size(self.renderer.as_ptr(), w, h);
             ass_set_storage_size(self.renderer.as_ptr(), side(storage.0), side(storage.1));
+            // Square pixels on screen, as mpv draws text subtitles (the display's pixel aspect): libass would else
+            // derive it from frame vs storage size and squash the text when the picture is cropped or reshaped.
+            ass_set_pixel_aspect(self.renderer.as_ptr(), 1.0);
             ass_render_frame(
                 self.renderer.as_ptr(),
                 self.track.as_ptr(),
@@ -303,6 +307,28 @@ MarginV, Encoding\nStyle: Default,DejaVu Sans,40,&H000000FF,&H000000FF,&H0000000
         ass.add_event(b"0,0,Default,,0,0,0,,Red text", 1000, 2000);
         let again = ass.render(1500, size, size).0.expect("still shows");
         assert_eq!(again, shown);
+    }
+
+    /// Columns between the first and last drawn pixel.
+    fn text_width(bgra: &[u8], width: usize) -> usize {
+        let columns: Vec<usize> = bgra
+            .chunks(4)
+            .enumerate()
+            .filter(|(_, p)| p[3] > 0)
+            .map(|(i, _)| i % width)
+            .collect();
+        columns.iter().max().unwrap_or(&0) - columns.iter().min().unwrap_or(&0)
+    }
+
+    #[test]
+    fn text_keeps_its_shape_when_the_picture_is_cropped() {
+        let mut ass = Ass::new(HEADER).expect("libass starts");
+        ass.add_event(b"0,0,Default,,0,0,0,,Wide text", 0, 2000);
+        let whole = ass.render(100, (640, 360), (640, 360)).0.expect("shows");
+        // A 4:3 crop of the 16:9 video: shown 480x360, the video still stored at 640x360.
+        let cropped = ass.render(100, (480, 360), (640, 360)).0.expect("shows");
+        let (a, b) = (text_width(&whole, 640), text_width(&cropped, 480));
+        assert!(a > 100 && a.abs_diff(b) <= 2, "{a} vs {b} columns");
     }
 
     #[test]
