@@ -4,18 +4,11 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{H264, HEVC, media, poll_until};
+use common::{H264, HEVC, media, open_muted, poll_until};
 use gpui_video::convert::{Colour, Matrix, Range};
 use gpui_video::{Player, Source, State};
 
 const OPEN: Duration = Duration::from_secs(15);
-
-fn open_muted(name: &str) -> Option<Player> {
-    let path = media(name)?;
-    let mut player = Player::open(&Source::Path(path), None, None).expect("valid source");
-    player.set_muted(true);
-    Some(player)
-}
 
 #[test]
 fn opens_paused_with_ffprobes_duration_and_tracks() {
@@ -63,9 +56,16 @@ fn frames_arrive_in_order_with_colour() {
         (frame.colour.matrix, frame.colour.range),
         (Matrix::Bt709, Range::Limited)
     );
-    let bgra = frame.to_bgra().expect("CPU frame");
-    assert_eq!(bgra.len(), 1920 * 1080 * 4);
-    assert!(bgra.iter().any(|&b| b != bgra[0]), "a uniform frame");
+    let surface = frame.to_surface().expect("CPU frame");
+    #[allow(irrefutable_let_patterns, reason = "PixelBuffer exists on macOS only")]
+    let gpui::VideoImage::Cpu(planes) = &surface.image else {
+        unreachable!("software decoding gives CPU frames")
+    };
+    assert_eq!(planes.y().len(), 1920 * 1080);
+    assert!(
+        planes.y().iter().any(|&b| b != planes.y()[0]),
+        "a uniform frame"
+    );
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn hevc_plays() {
         frames.len() >= 30
     });
     assert!(frames.windows(2).all(|w| w[0].pts < w[1].pts));
-    frames[29].to_bgra().expect("CPU frame");
+    frames[29].to_surface().expect("CPU frame");
     // A file with no sound: the position follows the frames (lumina's own clock read 0.8 s after 6 s here).
     assert_eq!(player.position(), frames[29].pts);
 }
