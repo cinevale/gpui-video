@@ -1,7 +1,8 @@
 //! Plays a video file in a GPUI window: space or a click plays and pauses.
 //!
 //! ```sh
-//! cargo run --release --example play -- path/to/video.mp4 [--quit-after SECONDS] [--mute]
+//! cargo run --release --example play -- path/to/video.mp4 [--quit-after SECONDS] [--mute] [--crop W:H]
+//!     [--aspect W:H] [--sub FILE]... [--seek SECONDS]
 //! ```
 //!
 //! With `--quit-after`, it plays from the start, quits after that long and prints what it measured (time to the
@@ -76,7 +77,7 @@ fn report(video: &VideoView, opened: Instant, played_for: Duration) {
     }
     if stats.frames > 0 {
         println!(
-            "BGRA conversion: mean {:.2?}, max {:.2?} per frame; longest gap between drawn frames {:.1?}",
+            "NV12 repack: mean {:.2?}, max {:.2?} per frame; longest gap between drawn frames {:.1?}",
             stats.convert_total / u32::try_from(stats.frames).unwrap_or(u32::MAX),
             stats.convert_max,
             stats.max_frame_gap
@@ -84,13 +85,24 @@ fn report(video: &VideoView, opened: Instant, played_for: Duration) {
     }
 }
 
+/// A "16:9" or "2.35:1" shape as a width/height ratio.
+fn shape(text: &str) -> Option<f32> {
+    let (w, h) = text.split_once(':')?;
+    Some(w.parse::<f32>().ok()? / h.parse::<f32>().ok()?)
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(path) = args.next() else {
-        eprintln!("usage: play <video file> [--quit-after SECONDS] [--mute]");
+        eprintln!(
+            "usage: play <video file> [--quit-after SECONDS] [--mute] [--crop W:H] [--aspect W:H] \
+             [--sub FILE]... [--seek SECONDS]"
+        );
         std::process::exit(2);
     };
     let (mut quit_after, mut mute) = (None, false);
+    let (mut crop, mut aspect) = (None, None);
+    let (mut subtitles, mut seek) = (Vec::new(), None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--quit-after" => {
@@ -101,6 +113,15 @@ fn main() {
                     .and_then(|secs| Duration::try_from_secs_f64(secs).ok());
             }
             "--mute" => mute = true,
+            "--crop" => crop = args.next().as_deref().and_then(shape),
+            "--aspect" => aspect = args.next().as_deref().and_then(shape),
+            "--sub" => subtitles.extend(args.next()),
+            "--seek" => {
+                seek = args
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .and_then(|secs| Duration::try_from_secs_f64(secs).ok());
+            }
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -109,7 +130,7 @@ fn main() {
     }
 
     let opened = Instant::now();
-    let mut player = match Player::open(&Source::Path(path.into()), None, None) {
+    let mut player = match Player::open(&Source::Path(path.into()), seek, None) {
         Ok(player) => player,
         Err(e) => {
             eprintln!("can't open: {e}");
@@ -117,6 +138,11 @@ fn main() {
         }
     };
     player.set_muted(mute);
+    for file in subtitles {
+        if let Err(e) = player.add_subtitle(std::path::Path::new(&file)) {
+            eprintln!("{file}: {e}");
+        }
+    }
     if quit_after.is_some() {
         player.play();
     }
@@ -130,7 +156,12 @@ fn main() {
             ..Default::default()
         };
         let opening = cx.open_window(options, move |window, cx| {
-            let video = cx.new(|_| VideoView::new(player));
+            let video = cx.new(|_| {
+                let mut view = VideoView::new(player);
+                view.set_crop(crop);
+                view.set_aspect(aspect);
+                view
+            });
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
             cx.new(|cx| {

@@ -8,27 +8,99 @@ lumina-video decodes (audio, A/V sync, seeking, tracks); Cinevale's GPUI fork dr
 crate is the glue: the GPUI video element, the player API (the C++ app's player behaviour is the specification), and
 Cinevale's own lumina providers (a torrent byte source, hardware decoding, colour info, subtitles).
 
-**Status:** phase 1, Linux first. `Player` plays files and http(s) URLs through lumina (play, pause, seek, speed,
-volume, mute, start/end range, audio tracks); `VideoView` draws it in a GPUI window through a CPU stopgap
-(YUV→BGRA on the CPU, `paint_image` per frame) until the GPUI fork's cross-platform `paint_surface` lands. The
-`VideoFrame` type in `convert` (CPU planes or a GPU surface, plus timestamp and colour info) is a **draft** to agree
-with the GPUI renderer side. Not yet: subtitles, cache/buffering states, hardware frames, HDR, macOS/Windows checks.
+**Status:** phase 3, Linux first. `Player` plays files and http(s) URLs through lumina (play, pause, seek, speed,
+volume, mute, start/end range, audio tracks) and tags every frame with the stream's colour (matrix, range, transfer,
+primaries); `VideoView` draws it in a GPUI window with the fork's `paint_surface`: each frame is repacked into 8-bit
+NV12 `CpuPlanes` and the renderer converts it to RGB with the frame's matrix and range. Checked on Linux (wgpu) with
+H.264, HEVC 8 and 10-bit, VP9, AV1, MP4/WebM/MKV, BT.601 SD, PQ and HLG. Phase 3 adds the C++ player's rules:
+subtitles, paused-for-cache, recording, screenshots, crop and aspect, the RGBA fallback, and real-time pacing for
+clips without sound. Phase 4 (feature `torrents`) plays torrents while they download, through librqbit. Not yet:
+hardware frames, request headers, Windows, macOS.
+
+What doesn't show right yet, and why:
+- PQ and HLG frames show their code values as SDR (washed out), BT.2020 primaries show as BT.709, and 10-bit frames
+  are rounded to 8 bits: GPUI's `VideoSurface` carries only the matrix and range, and 8-bit NV12 (renderer step 5).
+- Video that isn't 4:2:0 YUV at 8 or 10 bits (4:2:2, 4:4:4, 12-bit, and full-range "JPEG-style" streams) comes out
+  of lumina as RGBA, converted with BT.601 whatever the stream says (its swscale context ignores the matrix,
+  ffmpeg_media.rs:750-764); `VideoView` draws it through GPUI's image path (BGRA), so it plays, a copy per frame.
+
+### The C++ player's rules, mapped
+
+| mpv / `MpvPlayer` | Here |
+|---|---|
+| `aid` | `select_audio_track`; with an audio device lumina reopens the decoder on the new stream (tested). |
+| `sid`, `sub-add`, `sub-auto` | `select_subtitle_track` (`None` = off), `add_subtitle`; files named like the video (`film.srt`, `film.en.srt`, `.ass`, `.ssa`, `.vtt`, `.sup`) load at open. |
+| subtitle rendering | libass for ASS/SSA (full styling) and SRT/WebVTT (FFmpeg's default style); PGS/DVD/DVB decoded by FFmpeg into images. `Player::subtitle` gives a BGRA image for the current position at the shown size; `VideoView` draws it. |
+| `paused-for-cache`, `cache-pause` | `State::Buffering`: playing with no frame to show for `STALL` (500 ms), the clock held; resumes when frames come. Frames lumina holds back because its audio clock stopped (no audio data) count as none. lumina's Linux decoder never reports buffering itself (`buffering_percent` is always 100, video.rs:1210). |
+| `cache-pause-initial` | Same state before the first frame of a slow source. |
+| `cache-pause-wait` (10 s cushion for live TV) | Gap: playback resumes on the first frame; lumina has no read-ahead fill to wait on for this path (`PacketPlayer::fill`, packet_player.rs:143, belongs to a player nothing uses yet). |
+| `cache`, `demuxer-max-bytes`, `demuxer-max-back-bytes`, `demuxer-readahead-secs`, `cache-on-disk`, `demuxer-seekable-cache` | Gap: lumina's Linux decoder reads packets on demand to fill its frame queue, with no demuxer cache; its `ReadAhead` buffer (32 MiB, read_ahead.rs:7-8) is only used by `PacketPlayer`. No back buffer, no disk cache, no setting. For torrents, the downloaded file is the cache. |
+| `user-agent`, `referrer`, `http-header-fields` | Gap: lumina opens network sources with only timeouts set (`open_cancellable`, ffmpeg_media.rs:352-379) and `CorePlayer::new(url)` (player.rs:181) takes no options; adding them needs a lumina change. |
+| `stream-record` | `start_recording` / `stop_recording`: packets remuxed by FFmpeg into the extension's container, written as `.part` and renamed when finished (also on drop). |
+| `screenshot-to-file` | `current_frame()` then `VideoFrame::save_png` (off the UI thread). |
+| `video-crop`, `video-aspect-override` | `VideoView::set_crop`, `set_aspect` (width:height), applied when drawing. Subtitles keep their shape, as mpv draws them: text at square pixels in the shown area, bitmaps scaled to its height and centred. |
+| torrent streams (`TorrentStreams`, mpv's stream callbacks) | `Source::Torrent(TorrentFile)` (feature `torrents`), see below. |
+
+Subtitles and recording open the source a second time (lumina doesn't hand out its demuxer's packets): a network
+source is fetched twice. libass is a C library: building needs `libass-dev` (0.17 or newer) found by pkg-config.
+
+### Torrents (feature `torrents`)
+
+`Player::open(&Source::Torrent(TorrentFile::new(handle, file)), ..)` plays a file of a librqbit torrent (our fork,
+`cinevale/rqbit` at `d1d66124`) while it downloads. librqbit's seekable stream fetches the pieces at the read
+position first; a read waits for them, which shows as `State::Buffering` once no frame has come for `STALL`.
+
+How the bytes reach lumina: a loopback HTTP server per player, on `127.0.0.1` with a random port and a random
+128-bit path (anything else gets 404; GET and HEAD only; one byte range per request; requests over 8 KiB or slower
+than 10 s are refused; at most 6 connections), stopped and joined when the `Player` drops, which also ends every
+read waiting for a piece. Not an FFmpeg custom I/O context behind a `DemuxerProvider`: lumina builds its providers
+itself (`default_providers()` in `CorePlayer::init_decoder`, player.rs:369, and again in its audio thread,
+audio_decoder.rs:83), so no provider of ours reaches it, and `CorePlayer::with_decoder` (player.rs:230) leaves
+`audio_thread` `None` (player.rs:263): no sound. FFmpeg also has no public way to add a URL protocol. Over HTTP,
+lumina's own path is used, sound included, and the subtitle reader, the probe and recordings open the same URL.
+
+Measured on loopback (this machine, `tests/torrent.rs`, the 12 MB 1080p H.264 clip, 256 KiB pieces, moov at the
+end): first frame from a fresh torrent 213-225 ms unlimited, 591-600 ms with the seeder at 2 MiB/s; a seek to 25 s
+past the download's edge (3.2 of 12.6 MB here) shows a frame from there after 2.9-4.5 s at 2 MiB/s (0.20-0.21 s
+once everything is here). Why the seek takes 3 s at 2 MiB/s (about 6 MB's worth) wasn't looked into.
+
+What doesn't match the C++ player yet:
+- No ready cushion (its `cache-pause-wait` of 30 s for torrents): playback resumes on the first frame, so a
+  download slower than the bitrate alternates `Buffering` and short runs of `Playing` (seen at 192 KiB/s for a
+  3.4 Mbit/s clip).
+- FFmpeg gives up on a read after 15 s without data (lumina's `rw_timeout`), then reconnects and the server waits
+  again; the player stays `Buffering` meanwhile. In the test where the seeder leaves for 20 s, playback resumed
+  6.7 s after it came back (one run); in an earlier run the picture then jumped from 2.3 s to 9.3 s (cause not
+  looked into).
+- librqbit doesn't redial a seeder that left and came back by itself; finding it again is up to DHT or trackers.
+
+### Not done on macOS
+
+Nothing here has been built or run on macOS. Phase 2 still needs there: a VideoToolbox `VideoDecoderProvider`
+(FFmpeg's hwaccel, `DecodedFrame::MacOS` for H.264, HEVC 8/10-bit, AV1/VP9 where the hardware has them, P010 for
+10-bit), handing its `CVPixelBuffer` to `paint_surface` without a copy; and the same format and colour checks as
+on Linux (`tests/formats.rs`, `tests/vs_ffmpeg.rs`, whose renderer half is Linux-only) run against the Metal renderer.
 
 ## Building
 
 System libraries (Debian/Ubuntu names): FFmpeg 7 development files (`libavcodec-dev libavformat-dev libavutil-dev
-libswscale-dev libswresample-dev`), ALSA (`libasound2-dev`), `pkg-config`, `libclang-dev` (for FFmpeg's bindings), and for
+libswscale-dev libswresample-dev`), libass (`libass-dev`, 0.17 or newer, for subtitles), ALSA (`libasound2-dev`),
+`pkg-config`, `libclang-dev` (for FFmpeg's bindings), and for
 GPUI's window `libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfreetype-dev` and a Vulkan driver.
 
 ```sh
 cargo build
 scripts/fetch-media.sh        # reference media (Big Buck Bunny, CC BY 3.0) into ~/.cache/cinevale-media
 cargo test                    # media tests are skipped, saying so, when the files aren't there
+cargo test --features torrents  # also the torrent tests (offline: seeder and downloader on 127.0.0.1)
 cargo run --release --example play -- ~/.cache/cinevale-media/bbb-1080p-h264-30s.mp4
 ```
 
-`CINEVALE_MEDIA` points the script and the tests at another media folder. In the example, space or a click plays
-and pauses.
+`CINEVALE_MEDIA` points the script and the tests at another media folder. The script needs `curl`, `sha256sum` and
+`ffmpeg` with libx264, libx265 and zscale (libzimg): some clips (10-bit SDR, PQ, HLG, BT.601, the MKV) are made
+from the official release, as listed at its top. The media tests also need `ffmpeg`/`ffprobe` on the path, and
+`tests/vs_ffmpeg.rs` a Vulkan or GL adapter for GPUI's offscreen renderer. In the example, space or a click plays
+and pauses; `--sub FILE`, `--seek SECONDS`, `--crop W:H` and `--aspect W:H` do what they say.
 
 Contributing: read [AGENTS.md](AGENTS.md) first.
 

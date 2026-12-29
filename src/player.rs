@@ -3,23 +3,31 @@
 //! Pull model: the owner calls [`Player::poll`] every repaint; it finishes opening, applies the start/end range,
 //! and hands out a frame when a new one is due (lumina's scheduler keeps audio as the master clock).
 
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lumina_video_core::colour::ColourInfo;
 use lumina_video_core::media_backend::{StreamKind, default_providers};
 use lumina_video_core::player::CorePlayer;
-use lumina_video_core::video::VideoState;
+use lumina_video_core::video::{VideoFrame as LuminaFrame, VideoState};
 
 pub use lumina_video_core::media_info::AudioTrack;
 
 use crate::convert::{Colour, ConvertError, VideoFrame};
+use crate::record::{RecordError, Recorder};
+use crate::subtitles::{SubtitleError, SubtitleImage, SubtitleTrack, Subtitles};
 
 /// Lowest and highest playback speed lumina accepts.
 pub const SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.25..=4.0;
+
+/// How long playback goes without a frame to show (decoder not at the end) before it counts as paused for cache.
+/// Longer than a local decoder's worst refill after a seek under load, so local files don't flicker into it.
+pub const STALL: Duration = Duration::from_millis(500);
 
 /// What to play.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +36,9 @@ pub enum Source {
     Path(PathBuf),
     /// An `http`, `https` or `file` URL (HLS playlists and IPTV streams included).
     Url(String),
+    /// A file of a torrent, played while it downloads (pieces at the play position are fetched first).
+    #[cfg(feature = "torrents")]
+    Torrent(crate::torrent::TorrentFile),
 }
 
 impl From<&Path> for Source {
@@ -51,9 +62,19 @@ pub enum PlayerError {
     /// No audio track with that index.
     #[error("no audio track {0}")]
     NoSuchTrack(u32),
+    /// A subtitle track or file couldn't be used.
+    #[error(transparent)]
+    Subtitle(#[from] SubtitleError),
+    /// A recording couldn't start or finish.
+    #[error(transparent)]
+    Record(#[from] RecordError),
     /// A frame couldn't be handed to the renderer.
     #[error(transparent)]
     Frame(#[from] ConvertError),
+    /// A torrent file couldn't be served to the decoder (no metadata yet, no such file, no socket).
+    #[cfg(feature = "torrents")]
+    #[error("can't play the torrent: {0}")]
+    Torrent(String),
 }
 
 /// Where playback stands.
@@ -76,13 +97,23 @@ pub enum State {
 /// A media player: open a source, control playback, pull frames.
 ///
 /// Threads: lumina's init, decode and audio threads belong to `core`, whose `Drop` stops and joins them; the
-/// colour probe thread belongs to `probe` and is cancelled and joined in our `Drop`.
+/// probe thread belongs to `probe` and is cancelled and joined in our `Drop`; the subtitle reader belongs to
+/// `subtitles` (stopped and joined when it's dropped), a recording's writer to `recording` (finished and joined
+/// when it stops or is dropped), a torrent's loopback server to `server` (stopped first in our `Drop`, so every
+/// reader waiting on it returns).
 pub struct Player {
     core: CorePlayer,
-    // Reads the stream's colour tags off the UI thread; cancelled by `probe_cancel`, joined in Drop.
-    probe: Option<JoinHandle<Option<ColourInfo>>>,
+    // The URL lumina plays, for our own second opens (subtitles).
+    url: String,
+    #[cfg(feature = "torrents")]
+    server: Option<crate::torrent::Server>,
+    // Reads the stream's colour tags and subtitle tracks off the UI thread; cancelled by `probe_cancel`, joined in
+    // Drop.
+    probe: Option<JoinHandle<Probe>>,
     probe_cancel: Arc<AtomicBool>,
     colour: Option<Colour>,
+    subtitles: Subtitles,
+    recording: Option<Recorder>,
     start: Option<Duration>,
     end: Option<Duration>,
     // Asked before lumina had a decoder to act on; applied once it has one.
@@ -92,6 +123,16 @@ pub struct Player {
     // for files without sound (0.8 s after 6 s of a silent HEVC clip).
     shown: Option<Duration>,
     ended: bool,
+    // Our presentation clock for sources without sound (when, at which pts and at which speed it started), and a
+    // frame lumina handed out before it was due on it. Restarted by play, pause, seek and speed changes.
+    clock: Option<(Instant, Duration, f32)>,
+    held: Option<Arc<LuminaFrame>>,
+    // Since when playback has had no frame to show and the decoder isn't at the end: past `STALL`, the player is
+    // paused for cache (lumina's Linux decoder never says so, see `state`).
+    starved: Option<Instant>,
+    // Where the last seek goes, until a frame from there arrives: earlier frames are from before it.
+    seek_target: Option<Duration>,
+    last_frame: Option<VideoFrame>,
 }
 
 impl Player {
@@ -112,27 +153,56 @@ impl Player {
             return Err(PlayerError::InvalidRange);
         }
         let url = source_url(source)?;
+        #[cfg(feature = "torrents")]
+        let (server, url) = match source {
+            Source::Torrent(file) => {
+                let server = crate::torrent::Server::start(file).map_err(PlayerError::Torrent)?;
+                let url = server.url().to_owned();
+                (Some(server), url)
+            }
+            _ => (None, url),
+        };
         let mut core = CorePlayer::new(url.clone());
         core.init_decoder();
         let probe_cancel = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&probe_cancel);
-        // shortcut: the colour tags come from a second demuxer open (lumina keeps its decoder, and `colour()`, to
-        // itself in CorePlayer::new; with_decoder would lose its audio thread), until lumina passes colour out.
+        let (probe_url, file) = (
+            url.clone(),
+            if let Source::Path(path) = source {
+                Some(path.clone())
+            } else {
+                None
+            },
+        );
+        // shortcut: the colour tags come from a second, demux-only open, until lumina hands colour out with frames.
+        // The decoder that knows them (MediaVideoDecoder::colour, media_decoder.rs:539) is opened and owned inside
+        // CorePlayer's init thread (player.rs:369-376); opening it ourselves and passing it to with_decoder
+        // (player.rs:230) leaves audio_thread None (:263), which play/pause/seek/tracks/speed drive (:593-1017).
         let probe = std::thread::Builder::new()
-            .name("gpui-video colour probe".into())
-            .spawn(move || probe_colour(&url, cancel))
+            .name("gpui-video probe".into())
+            .spawn(move || probe(&probe_url, file.as_deref(), cancel))
             .ok();
         Ok(Self {
             core,
+            url,
+            #[cfg(feature = "torrents")]
+            server,
             probe,
             probe_cancel,
             colour: None,
+            subtitles: Subtitles::new(),
+            recording: None,
             start: start.filter(|s| !s.is_zero()),
             end,
             pending_play: false,
             pending_seek: None,
             shown: None,
             ended: false,
+            clock: None,
+            starved: None,
+            held: None,
+            seek_target: None,
+            last_frame: None,
         })
     }
 
@@ -142,6 +212,9 @@ impl Player {
     /// # Errors
     /// [`PlayerError::Frame`] when the decoder hands out a frame this crate can't describe.
     pub fn poll(&mut self) -> Result<Option<VideoFrame>, PlayerError> {
+        if let Some(recording) = &self.recording {
+            recording.playhead(self.position());
+        }
         if !self.core.is_initialized() {
             if !self.core.check_init_complete() {
                 return Ok(None);
@@ -151,13 +224,54 @@ impl Player {
         if matches!(self.core.state(), VideoState::Error(_)) {
             return Ok(None);
         }
-        self.core.sync_metadata_from_decode_thread();
-        let Some(frame) = self.core.poll_new_frame() else {
-            if self.core.is_eos() && self.core.is_queue_empty() {
-                self.ended = true;
-            }
+        // Frames wait for the colour probe (a demux-only open, normally done before lumina's decoder), so none is
+        // drawn with the guessed colour. A probe that fails ends at once and leaves the guess.
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(|probe| !probe.is_finished())
+        {
             return Ok(None);
+        }
+        self.finish_probe();
+        self.core.sync_metadata_from_decode_thread();
+        let frame = loop {
+            let Some(frame) = self.held.take().or_else(|| self.core.poll_new_frame()) else {
+                if self.core.is_eos() && self.core.is_queue_empty() {
+                    self.ended = true;
+                } else {
+                    // Queued frames can wait too: with sound, lumina holds them until the audio clock (stopped
+                    // while its data is missing) reaches them. A frame every <= STALL resets this.
+                    self.starved.get_or_insert_with(Instant::now);
+                }
+                return Ok(None);
+            };
+            // Back from a stall: our clock for silent sources starts again from this frame instead of rushing
+            // through the frames it "missed" (lumina's audio clock stops by itself while data is missing).
+            if self
+                .starved
+                .take()
+                .is_some_and(|since| since.elapsed() >= STALL)
+            {
+                self.clock = None;
+            }
+            // lumina's seeks are exact (media_decoder.rs:864-868), so an earlier frame was decoded before the seek
+            // reached its decode thread, and left the queue before the thread flushed it. Its scheduler started
+            // its clock on that frame (frame_queue.rs:2490-2512): restart it for the next one.
+            if let Some(target) = self
+                .seek_target
+                .filter(|&target| frame.pts + Duration::from_millis(1) < target)
+            {
+                self.core.scheduler_mut().seek(target);
+                continue;
+            }
+            self.seek_target = None;
+            break frame;
         };
+        if !self.due(&frame) {
+            self.held = Some(frame);
+            return Ok(None);
+        }
         if self.end.is_some_and(|end| frame.pts >= end) {
             self.core.pause();
             self.ended = true;
@@ -165,7 +279,38 @@ impl Player {
         }
         self.shown = Some(frame.pts);
         let colour = self.colour();
-        Ok(Some(VideoFrame::from_lumina(frame, colour)?))
+        let frame = VideoFrame::from_lumina(frame, colour)?;
+        self.last_frame = Some(frame.clone());
+        Ok(Some(frame))
+    }
+
+    /// The frame shown last (or `None` before the first): for a screenshot with [`VideoFrame::save_png`], run off
+    /// the UI thread. Shares the pixels; holding it keeps that one frame's memory alive.
+    #[must_use]
+    pub fn current_frame(&self) -> Option<VideoFrame> {
+        self.last_frame.clone()
+    }
+
+    /// Whether `frame` is due now. With sound, lumina's audio clock decides. Without it, lumina's scheduler runs
+    /// on the wall clock but takes frames up to 2.09 s ahead of it (`LIVE_BASE_AHEAD_TOLERANCE` +
+    /// `LIVE_ACCEPT_JITTER_TOLERANCE`, `frame_queue.rs:1492,1500,2686`), and its paced decoder releases each frame
+    /// 300 ms early (`PACING_LEAD`, `media_decoder.rs:333,349`), re-anchored on every play and seek
+    /// (`media_decoder.rs:933-947`): a silent clip jumped ~330 ms ahead each time. So we time those frames.
+    fn due(&mut self, frame: &LuminaFrame) -> bool {
+        let now = Instant::now();
+        let speed = self.core.speed();
+        let Some((started, from, _)) = self
+            .clock
+            .filter(|&(_, _, s)| (s - speed).abs() < f32::EPSILON)
+        else {
+            // lumina applies a speed change a little later (CorePlayer::sync_speed): restart from this frame.
+            self.clock = Some((now, frame.pts, speed));
+            return true;
+        };
+        if self.core.audio_handle().is_available() || self.state() != State::Playing {
+            return true;
+        }
+        now >= started + frame.pts.saturating_sub(from).div_f32(speed)
     }
 
     fn on_opened(&mut self) {
@@ -174,6 +319,8 @@ impl Player {
         }
         if let Some(position) = self.pending_seek.take() {
             self.core.seek(position);
+            self.seek_target = Some(position);
+            self.subtitles.seek(position);
             self.shown = Some(position);
         }
         if std::mem::take(&mut self.pending_play) {
@@ -184,18 +331,30 @@ impl Player {
         }
     }
 
+    /// Takes the probe's results once it's done: the stream's colour, and the subtitle tracks (one of which may be
+    /// shown at once, as mpv would pick it).
+    fn finish_probe(&mut self) {
+        if !self.probe.as_ref().is_some_and(JoinHandle::is_finished) {
+            return;
+        }
+        let height = self.core.dimensions().map_or(0, |(_, h)| h);
+        // A probe that panicked found nothing: the colour is guessed and no track is listed.
+        let probe = self
+            .probe
+            .take()
+            .and_then(|probe| probe.join().ok())
+            .unwrap_or_default();
+        self.colour = Some(probe.colour.map_or(Colour::guess(height), |info| {
+            Colour::from_lumina(&info, height)
+        }));
+        if let Some(id) = self.subtitles.found(probe.subtitles, probe.beside) {
+            // A track that can't be read leaves subtitles off, with the reason in subtitle_error().
+            let _ = self.select_subtitle_track(Some(id));
+        }
+    }
+
     /// The stream's colour once probed; until then (or if untagged), the usual guess for its height.
     fn colour(&mut self) -> Colour {
-        if self.colour.is_none() && self.probe.as_ref().is_some_and(JoinHandle::is_finished) {
-            let height = self.core.dimensions().map_or(0, |(_, h)| h);
-            let info = self
-                .probe
-                .take()
-                .and_then(|probe| probe.join().ok().flatten());
-            self.colour = Some(info.map_or(Colour::guess(height), |info| {
-                Colour::from_lumina(&info, height)
-            }));
-        }
         self.colour
             .unwrap_or_else(|| Colour::guess(self.core.dimensions().map_or(0, |(_, h)| h)))
     }
@@ -209,6 +368,8 @@ impl Player {
         if std::mem::take(&mut self.ended) {
             self.seek(self.start_or_zero());
         }
+        self.clock = None;
+        self.starved = None;
         self.core.play();
     }
 
@@ -219,6 +380,8 @@ impl Player {
     /// Pauses; the current frame stays.
     pub fn pause(&mut self) {
         self.pending_play = false;
+        self.clock = None;
+        self.starved = None;
         self.core.pause();
     }
 
@@ -238,8 +401,13 @@ impl Player {
             return;
         }
         self.ended = false;
+        self.held = None;
+        self.clock = None;
+        self.starved = None;
         self.core.seek(position);
+        self.seek_target = Some(position);
         self.shown = Some(position);
+        self.subtitles.seek(position);
     }
 
     /// Sets the playback speed.
@@ -250,6 +418,8 @@ impl Player {
         if !SPEED_RANGE.contains(&speed) {
             return Err(PlayerError::InvalidSpeed(speed));
         }
+        self.clock = None;
+        self.starved = None;
         self.core.set_speed(speed);
         Ok(())
     }
@@ -306,9 +476,10 @@ impl Player {
 
     /// Where playback stands.
     ///
-    /// lumina never enters `Buffering` today (it reports `buffering_percent` and audio stalls instead), so
-    /// [`State::Buffering`] here means playing with less than a full read-ahead or a stalled audio clock; there is
-    /// no "paused for cache" yet.
+    /// [`State::Buffering`] is mpv's `paused-for-cache`: playing, but with no frame to show for [`STALL`] (the
+    /// decoder is waiting for data), or with lumina reporting a short read-ahead or a stalled audio clock. lumina's
+    /// Linux decoder never enters `Buffering` and always reports 100 % (`MediaVideoDecoder` keeps the default
+    /// `buffering_percent`, video.rs:1210), so the frame queue running dry is what we watch.
     #[must_use]
     pub fn state(&self) -> State {
         if self.ended {
@@ -324,7 +495,10 @@ impl Player {
                 }
             }
             VideoState::Playing { .. } | VideoState::Buffering { .. } => {
-                if self.core.buffering_percent() < 100 || self.core.is_audio_stall() {
+                if self.core.buffering_percent() < 100
+                    || self.core.is_audio_stall()
+                    || self.starved.is_some_and(|since| since.elapsed() >= STALL)
+                {
                     State::Buffering
                 } else {
                     State::Playing
@@ -358,10 +532,94 @@ impl Player {
         self.core.select_audio_track(index);
         Ok(())
     }
+
+    /// The subtitle tracks: the source's own, then files beside it with its name (found once it's open), then
+    /// files added with [`Player::add_subtitle`].
+    #[must_use]
+    pub fn subtitle_tracks(&self) -> Vec<SubtitleTrack> {
+        self.subtitles.tracks()
+    }
+
+    /// The subtitle track shown, by [`SubtitleTrack::id`]; `None` when subtitles are off.
+    #[must_use]
+    pub fn selected_subtitle_track(&self) -> Option<u32> {
+        self.subtitles.selected()
+    }
+
+    /// Shows subtitle track `id`, or none (mpv's `sid`, `no` for off). Opening first starts a thread that reads
+    /// the track from the current position.
+    ///
+    /// # Errors
+    /// [`PlayerError::Subtitle`] if there's no such track or its reader can't start.
+    pub fn select_subtitle_track(&mut self, id: Option<u32>) -> Result<(), PlayerError> {
+        Ok(self.subtitles.select(id, &self.url, self.position())?)
+    }
+
+    /// Adds a subtitle file (SRT, ASS/SSA, `WebVTT`, PGS `.sup`...) as a track and shows it (mpv's `sub-add` with
+    /// `select`), returning its id.
+    ///
+    /// # Errors
+    /// [`PlayerError::Subtitle`] if the file isn't there, isn't a file, or is larger than 64 MiB. A file that
+    /// turns out not to be subtitles shows up in [`Player::subtitle_error`].
+    pub fn add_subtitle(&mut self, path: &Path) -> Result<u32, PlayerError> {
+        let id = self.subtitles.add(path)?;
+        self.select_subtitle_track(Some(id))?;
+        Ok(id)
+    }
+
+    /// Why the subtitle track shown couldn't be read, if it couldn't.
+    #[must_use]
+    pub fn subtitle_error(&self) -> Option<SubtitleError> {
+        self.subtitles.error()
+    }
+
+    /// The subtitle showing at the current position, drawn for a video area of `display` pixels (the size it's
+    /// shown at on screen, so text is sharp); `None` when nothing shows. Call on every repaint, after
+    /// [`Player::poll`]; an unchanged subtitle comes back with the same pixels.
+    pub fn subtitle(&mut self, display: (u32, u32)) -> Option<SubtitleImage> {
+        if display.0 == 0 || display.1 == 0 {
+            return None;
+        }
+        let video = self.dimensions().unwrap_or(display);
+        self.subtitles.image(self.position(), display, video)
+    }
+
+    /// Starts recording what's playing, from the current position, into `path` (mpv's `stream-record`): the
+    /// source's audio, video and subtitle packets copied as they are, into the container `path`'s extension names
+    /// (`.mkv`, `.webm`, `.mp4`, `.mov`, `.ts`). The file is written as `<path>.part` and only takes its name once
+    /// finished. A recording already running is finished first.
+    ///
+    /// # Errors
+    /// [`PlayerError::Record`] for an extension we don't write, or if the previous recording failed.
+    pub fn start_recording(&mut self, path: &Path) -> Result<(), PlayerError> {
+        self.stop_recording()?;
+        let location = lumina_video_core::ffmpeg_media::input_location(&self.url).into_owned();
+        self.recording = Some(Recorder::start(location, self.position(), path)?);
+        Ok(())
+    }
+
+    /// Stops recording and finishes the file; returns its path, or `None` if nothing was recording. Blocks while
+    /// the file is finished (trailer, sync, rename): short, but call it off the UI thread for a slow disk.
+    ///
+    /// # Errors
+    /// [`PlayerError::Record`] if the recording failed; the partial file was removed.
+    pub fn stop_recording(&mut self) -> Result<Option<PathBuf>, PlayerError> {
+        Ok(self.recording.take().map(Recorder::stop).transpose()?)
+    }
+
+    /// Recording now.
+    #[must_use]
+    pub fn recording(&self) -> bool {
+        self.recording.is_some()
+    }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
+        // First: readers blocked on a piece that isn't there (lumina's, the probe's) get an error now, so the
+        // joins below don't wait out FFmpeg's 15 s read timeout.
+        #[cfg(feature = "torrents")]
+        drop(self.server.take());
         self.probe_cancel.store(true, Ordering::Release);
         if let Some(probe) = self.probe.take() {
             // A probe that panicked has nothing to clean up; its colour is simply not used.
@@ -400,15 +658,40 @@ fn source_url(source: &Source) -> Result<String, PlayerError> {
                 )),
             }
         }
+        // Served by our loopback server instead (Player::open); this placeholder is never opened.
+        #[cfg(feature = "torrents")]
+        Source::Torrent(_) => Ok(String::new()),
     }
 }
 
-/// The video stream's colour tags, read from the container without starting a decoder.
-fn probe_colour(url: &str, cancel: Arc<AtomicBool>) -> Option<ColourInfo> {
-    let providers = default_providers()?;
-    let demuxer = providers.demuxer.open_cancellable(url, cancel).ok()?;
-    let stream = demuxer.info().best(StreamKind::Video)?;
-    lumina_video_core::ffmpeg_media::stream_colour(stream)
+/// What the probe thread finds.
+#[derive(Default)]
+struct Probe {
+    colour: Option<ColourInfo>,
+    subtitles: Vec<(SubtitleTrack, usize)>,
+    beside: Vec<PathBuf>,
+}
+
+/// The video stream's colour tags and the subtitle tracks, read from the container without starting a decoder,
+/// and the subtitle files beside a local `file`.
+fn probe(url: &str, file: Option<&Path>, cancel: Arc<AtomicBool>) -> Probe {
+    let beside = file.map_or_else(Vec::new, crate::subtitles::beside);
+    let Some(demuxer) =
+        default_providers().and_then(|p| p.demuxer.open_cancellable(url, cancel).ok())
+    else {
+        return Probe {
+            beside,
+            ..Probe::default()
+        };
+    };
+    let info = demuxer.info();
+    Probe {
+        colour: info
+            .best(StreamKind::Video)
+            .and_then(lumina_video_core::ffmpeg_media::stream_colour),
+        subtitles: crate::subtitles::embedded_tracks(info),
+        beside,
+    }
 }
 
 #[cfg(test)]

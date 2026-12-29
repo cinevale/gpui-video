@@ -11,17 +11,49 @@ publish = false
 # Pinned by exact rev (AGENTS.md section 3). lumina decodes, plays audio and paces frames; default features
 # (ffmpeg, device-audio) are the ones the player needs.
 lumina-video-core = { git = "https://github.com/lumina-video/lumina-video", rev = "0ec8e0693f00ec8990343dd94b69a4b6524defc2" }
-# Our GPUI fork: the element draws into it. No default features: the library needs no image decoders or platform.
-gpui = { git = "https://github.com/cinevale/gpui", rev = "45bdc81d23bcf18bde4ad74aa8cbccc007b43765", default-features = false }
+# Our GPUI fork (main after its video-surface PRs): the element draws frames with `paint_surface`. No default
+# features: the library needs no image decoders or platform.
+gpui = { git = "https://github.com/cinevale/gpui", rev = "24f409c8259d729aebbd3c1d3a834ee687e7843c", default-features = false }
 thiserror = "2"
+# Screenshots as PNG (VideoFrame::save_png). Already built into every gpui-video build through gpui (resvg,
+# tiny-skia); pure Rust, MIT/Apache-2.0.
+png = "0.18"
+# Subtitles: our own demux-only open of the source and FFmpeg's subtitle decoders (text formats to ASS, bitmap
+# formats to images). The same ffmpeg-next lumina builds on (same version and FFmpeg libraries, already compiled
+# in); WTFPL, FFmpeg itself LGPL/GPL. Features as lumina enables them, so one build serves both.
+ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
+
+# Torrents played while they download (feature `torrents`): our librqbit fork, pinned by exact rev (AGENTS.md
+# section 3); its seekable file stream fetches the pieces at the read position first.
+librqbit = { git = "https://github.com/cinevale/rqbit", rev = "d1d661246019da5a3952ccac7c692f319b7e95da", optional = true, default-features = false, features = ["rust-tls"] }
+# The loopback server that hands a torrent file to lumina (src/torrent.rs) runs on tokio, which librqbit already
+# builds on (same 1.x; MIT); librqbit's stream is a tokio AsyncRead + AsyncSeek.
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+# The stream URL's secret token, from the OS's random source. Already built through librqbit and gpui; MIT/Apache-2.0.
+getrandom = { version = "0.3", optional = true }
+
+[features]
+default = []
+torrents = ["dep:librqbit", "dep:tokio", "dep:getrandom"]
+
+[build-dependencies]
+# Finds libass (subtitle rendering, linked by src/ass.rs) through pkg-config. Already a build dependency of
+# ffmpeg-sys-next; MIT/Apache-2.0.
+pkg-config = "0.3"
 
 [dev-dependencies]
 # Opens a real window for examples/play.rs: the platform backend (X11 and Wayland on Linux).
-gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "45bdc81d23bcf18bde4ad74aa8cbccc007b43765", default-features = false, features = ["x11", "wayland"] }
+gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "24f409c8259d729aebbd3c1d3a834ee687e7843c", default-features = false, features = ["x11", "wayland"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The wgpu renderer GPUI uses on Linux, drawing offscreen: tests check it shows real frames in the right colours.
+gpui_renderer_wgpu = { git = "https://github.com/cinevale/gpui", rev = "24f409c8259d729aebbd3c1d3a834ee687e7843c", features = ["headless-renderer"] }
 
 # The AGENTS.md section 4 lint floor; allow a lint only per item, with a reason.
 [lints.rust]
-unsafe_code = "forbid"
+# Denied crate-wide and forbidden (#![forbid]) in every module except the FFI ones (src/ass.rs, src/ff.rs), which
+# allow it with a SAFETY comment per block; `forbid` here couldn't be lifted for them.
+unsafe_code = "deny"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

@@ -1,19 +1,29 @@
 //! `VideoView`: a GPUI view that owns a [`Player`] and draws its frames.
 
-use std::cell::RefCell;
+#![forbid(unsafe_code)]
+
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Context, Corners, ImageFrame, IntoElement, ParentElement, Pixels, Render, RenderImage,
-    Styled, Window, canvas, div, px, size,
+    Bounds, ContentMask, Context, Corners, DevicePixels, ImageFrame, IntoElement, ParentElement,
+    Pixels, Render, RenderImage, Size, Styled, VideoSurface, Window, canvas, div, point, px, size,
 };
 
 use crate::convert::VideoFrame;
 use crate::player::{Player, State};
+use crate::subtitles::SubtitleImage;
 
-/// Counters for measuring playback in the view (frames shown and the cost of the CPU stopgap).
+/// The picture being shown: a YUV surface, or a BGRA image for the RGBA frames lumina makes of other formats.
+#[derive(Clone)]
+enum Picture {
+    Surface(VideoSurface),
+    Image(Arc<RenderImage>),
+}
+
+/// Counters for measuring playback in the view (frames shown and the cost of preparing them).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Stats {
     /// Frames converted and drawn.
@@ -24,9 +34,9 @@ pub struct Stats {
     pub first_pts: Option<Duration>,
     /// The latest frame's timestamp.
     pub last_pts: Option<Duration>,
-    /// Time spent converting frames to BGRA, in total and for the slowest frame.
+    /// Time spent repacking frames into NV12 surfaces, in total.
     pub convert_total: Duration,
-    /// The slowest frame's conversion.
+    /// The slowest frame's repack.
     pub convert_max: Duration,
     /// When the latest frame was drawn.
     pub last_frame_at: Option<Instant>,
@@ -34,23 +44,31 @@ pub struct Stats {
     pub max_frame_gap: Duration,
 }
 
-/// A player drawn into a GPUI window, scaled to fit with its aspect ratio kept (black bars).
+/// A player drawn into a GPUI window with `surface()`, scaled to fit with its aspect ratio kept (black bars).
 ///
-/// Every repaint polls the player; a new frame is converted once and cached, so a repaint without a new frame
-/// redraws the cached image. While the player is opening or playing, it asks GPUI for the next frame.
+/// Every repaint polls the player; a new frame is repacked once into a [`VideoSurface`] (RGBA frames, which lumina
+/// makes of 4:2:2, 4:4:4, 12-bit and full-range video, into a BGRA image instead) and kept, so a repaint
+/// without a new frame draws a clone of it (GPUI then doesn't upload it again). While the player is opening or
+/// playing, it asks GPUI for the next frame.
 ///
 /// Open its window with `WindowOptions { inactive_frame_interval: None, .. }`: GPUI otherwise repaints an
 /// unfocused window at about 30 fps, and lumina, polled below the video's frame rate, hands out every frame in
 /// turn instead of skipping, so the picture falls behind the sound (seen with 30 fps media under Xvfb).
 pub struct VideoView {
     player: Player,
-    // shortcut: CPU conversion + image upload per frame, until the GPUI fork's cross-platform paint_surface lands.
-    image: Option<Arc<RenderImage>>,
+    frame: Option<Picture>,
     // A seek while paused: keep polling until its frame arrives.
     awaiting_frame: bool,
-    // Written by convert (render) and paint_image (paint) on the UI thread; read by `error`.
-    error: Rc<RefCell<Option<String>>>,
+    error: Option<String>,
     stats: Stats,
+    // Width:height shapes for cropping and for the picture's aspect, like the C++ player's crop and aspect menus.
+    crop: Option<f32>,
+    aspect: Option<f32>,
+    // The subtitle shown, and the GPUI image made of it.
+    subtitle: Option<(SubtitleImage, Arc<RenderImage>)>,
+    // The size the picture was last painted at, in device pixels: what subtitles are rendered for. Written by the
+    // paint closure, read by the next render (one repaint late after a resize).
+    display: Rc<Cell<(u32, u32)>>,
 }
 
 impl VideoView {
@@ -59,11 +77,27 @@ impl VideoView {
     pub fn new(player: Player) -> Self {
         Self {
             player,
-            image: None,
+            frame: None,
             awaiting_frame: true,
-            error: Rc::default(),
+            error: None,
             stats: Stats::default(),
+            crop: None,
+            aspect: None,
+            subtitle: None,
+            display: Rc::default(),
         }
+    }
+
+    /// Cuts the picture to a width:height shape (e.g. `2.35`), keeping its middle, like mpv's `video-crop` as
+    /// the C++ player sets it; `None`, zero, negative or not-a-number shows it whole. Call `cx.notify()` after.
+    pub fn set_crop(&mut self, shape: Option<f32>) {
+        self.crop = self::shape(shape);
+    }
+
+    /// Shows the picture in a width:height shape (e.g. `4.0 / 3.0`), stretching it, like mpv's
+    /// `video-aspect-override`; `None` (or an unusable number) keeps the picture's own. Call `cx.notify()` after.
+    pub fn set_aspect(&mut self, shape: Option<f32>) {
+        self.aspect = self::shape(shape);
     }
 
     /// The player, to read its state.
@@ -78,10 +112,10 @@ impl VideoView {
         &mut self.player
     }
 
-    /// The last frame that couldn't be converted or drawn, and why.
+    /// The last frame that couldn't be shown, and why.
     #[must_use]
     pub fn error(&self) -> Option<String> {
-        self.error.borrow().clone()
+        self.error.clone()
     }
 
     /// Playback counters since the view was made.
@@ -90,19 +124,25 @@ impl VideoView {
         self.stats
     }
 
-    fn show(&mut self, frame: &VideoFrame, window: &mut Window) -> Result<(), String> {
+    /// Prepares `frame` for drawing; an image it replaces goes back in `replaced`, to drop from GPUI's atlas.
+    fn show(
+        &mut self,
+        frame: &VideoFrame,
+        replaced: &mut Option<Arc<RenderImage>>,
+    ) -> Result<(), String> {
         let started = Instant::now();
-        let pixels = frame.to_bgra().map_err(|e| e.to_string())?;
-        let image = ImageFrame::from_bgra(frame.width, frame.height, pixels, Duration::ZERO)
-            .map_err(|e| e.to_string())?;
-        let spent = started.elapsed();
-        if let Some(old) = self
-            .image
-            .replace(Arc::new(RenderImage::from_frames([image])))
-        {
-            // Frees the old frame's atlas tile; without this every frame would stay in GPU memory.
-            window.drop_image(old).map_err(|e| e.to_string())?;
+        let picture = if frame.format.is_yuv() {
+            Picture::Surface(frame.to_surface().map_err(|e| e.to_string())?)
+        } else {
+            let bgra = frame.to_bgra().map_err(|e| e.to_string())?;
+            let image = ImageFrame::from_bgra(frame.width, frame.height, bgra, Duration::ZERO)
+                .map_err(|e| e.to_string())?;
+            Picture::Image(Arc::new(RenderImage::from_frames([image])))
+        };
+        if let Some(Picture::Image(old)) = self.frame.replace(picture) {
+            *replaced = Some(old);
         }
+        let spent = started.elapsed();
         let stats = &mut self.stats;
         let now = Instant::now();
         if let Some(last) = stats.last_frame_at.replace(now) {
@@ -116,19 +156,49 @@ impl VideoView {
         stats.convert_max = stats.convert_max.max(spent);
         Ok(())
     }
+
+    /// Takes the subtitle showing now from the player, as a GPUI image (made again only when it changed; the one
+    /// it replaces is freed from GPUI's atlas).
+    fn update_subtitle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = self.player.subtitle(self.display.get());
+        let same = match (&wanted, &self.subtitle) {
+            (Some(new), Some((old, _))) => Arc::ptr_eq(&new.bgra, &old.bgra) && new == old,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        let image = wanted.and_then(|sub| {
+            let frame =
+                ImageFrame::from_bgra(sub.width, sub.height, sub.bgra.to_vec(), Duration::ZERO)
+                    .ok()?;
+            Some((sub, Arc::new(RenderImage::from_frames([frame]))))
+        });
+        if let Some((_, old)) = std::mem::replace(&mut self.subtitle, image) {
+            cx.drop_image(old, Some(window));
+        }
+    }
 }
 
 impl Render for VideoView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut replaced = None;
         match self.player.poll() {
             Ok(Some(frame)) => {
                 self.awaiting_frame = false;
-                let shown = self.show(&frame, window);
-                *self.error.borrow_mut() = shown.err();
+                self.error = self.show(&frame, &mut replaced).err();
             }
             Ok(None) => {}
-            Err(e) => *self.error.borrow_mut() = Some(e.to_string()),
+            Err(e) => self.error = Some(e.to_string()),
         }
+        // Each RGBA frame is a new image in GPUI's sprite atlas: free the one it replaced.
+        // shortcut: the last image stays in the atlas after the view is dropped (Drop has no window), until the
+        // window closes; free it there if views come and go in a long-lived window.
+        if let Some(old) = replaced {
+            cx.drop_image(old, Some(window));
+        }
+        self.update_subtitle(window, cx);
         let state = self.player.state();
         if matches!(state, State::Opening | State::Playing | State::Buffering)
             || (self.awaiting_frame && state == State::Paused)
@@ -136,18 +206,56 @@ impl Render for VideoView {
             window.request_animation_frame();
         }
 
-        let image = self.image.clone();
-        let error = Rc::clone(&self.error);
+        // shortcut: canvas + paint_surface because the fork exports `surface()` on macOS only (gpui.rs:179),
+        // until that export is fixed there.
+        let frame = self.frame.clone();
+        let subtitle = self.subtitle.clone();
+        let display = Rc::clone(&self.display);
+        let (crop, aspect) = (self.crop, self.aspect);
         div().size_full().bg(gpui::black()).child(
             canvas(
                 |_, _, _| {},
                 move |bounds, (), window, _| {
-                    let Some(image) = image else { return };
-                    let fitted = fit(bounds, image.size(0).width.0, image.size(0).height.0);
-                    if let Err(e) =
-                        window.paint_image(bounds, fitted, Corners::default(), image, 0, false)
-                    {
-                        *error.borrow_mut() = Some(e.to_string());
+                    let Some(frame) = frame else { return };
+                    let size = match &frame {
+                        Picture::Surface(surface) => surface.size(),
+                        Picture::Image(image) => image.size(0),
+                    };
+                    let (shown, whole) = layout(bounds, size, crop, aspect);
+                    match frame {
+                        // The whole frame is drawn scaled so its cropped part fills `shown`; the mask cuts the rest.
+                        Picture::Surface(surface) => window.with_content_mask(
+                            Some(ContentMask { bounds: shown }),
+                            |window| {
+                                window.paint_surface(whole, surface);
+                            },
+                        ),
+                        Picture::Image(image) => {
+                            // An image the atlas can't take is skipped; the next frame tries again.
+                            let _ = window.paint_image(
+                                shown,
+                                whole,
+                                Corners::default(),
+                                image,
+                                0,
+                                false,
+                            );
+                        }
+                    }
+                    // Subtitles are drawn for the size the picture is shown at; the next repaint uses it.
+                    let scale = window.scale_factor();
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "on-screen sizes, rounded, far below u32::MAX and never negative"
+                    )]
+                    let device = |p: Pixels| (f32::from(p) * scale).round().max(0.0) as u32;
+                    display.set((device(shown.size.width), device(shown.size.height)));
+                    if let Some((placed, image)) = subtitle {
+                        let bounds = place(shown, &placed);
+                        // As for frames: skipped if the atlas can't take it.
+                        let _ =
+                            window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
                     }
                 },
             )
@@ -156,46 +264,154 @@ impl Render for VideoView {
     }
 }
 
-/// The largest rectangle of the image's aspect ratio inside `bounds`, centred.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "video sizes are far below f32's exact integer range"
-)]
-fn fit(bounds: Bounds<Pixels>, width: i32, height: i32) -> Bounds<Pixels> {
-    if width <= 0 || height <= 0 {
-        return bounds;
+/// Where a subtitle image goes: its canvas scaled to the height of the area the picture is shown in, its shape
+/// kept and centred across, as mpv letter-boxes bitmap subtitles (`osd_rescale_bitmaps` with a negative
+/// `compensate_par`), so a crop or aspect change doesn't squash them. Text canvases already have the area's shape.
+fn place(shown: Bounds<Pixels>, image: &SubtitleImage) -> Bounds<Pixels> {
+    #[allow(clippy::cast_precision_loss, reason = "picture sizes are exact in f32")]
+    let f = |v: u32| v as f32;
+    let scale = f32::from(shown.size.height) / f(image.canvas.1.max(1));
+    let left = (f32::from(shown.size.width) - f(image.canvas.0) * scale) / 2.0;
+    Bounds {
+        origin: point(
+            shown.origin.x + px(left + f(image.x) * scale),
+            shown.origin.y + px(f(image.y) * scale),
+        ),
+        size: size(px(f(image.width) * scale), px(f(image.height) * scale)),
     }
+}
+
+/// Where a frame of `frame` pixels goes in `bounds`: the rectangle shown (fitted with black bars, in the
+/// `aspect` shape if given, else the cropped picture's own), and where the whole frame must be drawn so that
+/// its middle part in the `crop` shape (if given) fills it.
+// shortcut: treats pixels as square, as the C++ player's crop does; anamorphic files need the pixel aspect.
+fn layout(
+    bounds: Bounds<Pixels>,
+    frame: Size<DevicePixels>,
+    crop: Option<f32>,
+    aspect: Option<f32>,
+) -> (Bounds<Pixels>, Bounds<Pixels>) {
+    #[allow(clippy::cast_precision_loss, reason = "video sizes are exact in f32")]
+    let (w, h) = (frame.width.0.max(1) as f32, frame.height.0.max(1) as f32);
+    let (cw, ch) = match crop {
+        Some(shape) if shape > w / h => (w, w / shape),
+        Some(shape) => (h * shape, h),
+        None => (w, h),
+    };
+    let shape = aspect.unwrap_or(cw / ch);
     let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-    let scale = (bw / width as f32).min(bh / height as f32);
-    let (w, h) = (width as f32 * scale, height as f32 * scale);
-    Bounds::new(
-        bounds.origin + gpui::point(px((bw - w) / 2.0), px((bh - h) / 2.0)),
-        size(px(w), px(h)),
-    )
+    let (sw, sh) = if bw / bh > shape {
+        (bh * shape, bh)
+    } else {
+        (bw, bw / shape)
+    };
+    let shown = Bounds {
+        origin: point(
+            bounds.origin.x + px((bw - sw) / 2.0),
+            bounds.origin.y + px((bh - sh) / 2.0),
+        ),
+        size: size(px(sw), px(sh)),
+    };
+    let (sx, sy) = (sw / cw, sh / ch);
+    let whole = Bounds {
+        origin: point(
+            shown.origin.x - px((w - cw) / 2.0 * sx),
+            shown.origin.y - px((h - ch) / 2.0 * sy),
+        ),
+        size: size(px(w * sx), px(h * sy)),
+    };
+    (shown, whole)
+}
+
+/// A width:height shape that can be used: finite and positive.
+fn shape(ratio: Option<f32>) -> Option<f32> {
+    ratio.filter(|r| r.is_finite() && *r > 0.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(w), px(h)),
+        }
+    }
+
+    fn close(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+        let n = |p: Pixels| f32::from(p);
+        [
+            (a.origin.x, b.origin.x),
+            (a.origin.y, b.origin.y),
+            (a.size.width, b.size.width),
+            (a.size.height, b.size.height),
+        ]
+        .iter()
+        .all(|&(p, q)| (n(p) - n(q)).abs() < 0.01)
+    }
+
     #[test]
-    fn fit_letterboxes_and_pillarboxes() {
-        let window = Bounds::new(gpui::point(px(0.0), px(0.0)), size(px(1000.0), px(1000.0)));
-        let close = |a: Pixels, b: f32| (f32::from(a) - b).abs() < 0.01;
-        let wide = fit(window, 1920, 1080);
+    fn subtitles_keep_their_shape_in_a_cropped_picture() {
+        let image = |x, y, width, height, canvas| SubtitleImage {
+            width,
+            height,
+            x,
+            y,
+            canvas,
+            bgra: Arc::from([]),
+        };
+        // A 1920x1080 bitmap canvas in a 4:3 crop shown at 960x720 from x=160: scaled by 720/1080, centred.
+        let shown = rect(160.0, 0.0, 960.0, 720.0);
+        let placed = place(shown, &image(660, 900, 600, 90, (1920, 1080)));
+        let s = 720.0 / 1080.0;
+        let left = 160.0 + (960.0 - 1920.0 * s) / 2.0;
         assert!(
-            close(wide.size.width, 1000.0) && close(wide.size.height, 562.5),
-            "{wide:?}"
+            close(
+                placed,
+                rect(left + 660.0 * s, 900.0 * s, 600.0 * s, 90.0 * s)
+            ),
+            "{placed:?}"
         );
+        // Text is rendered at the shown size (here at scale 2): it lands where it was drawn, unscaled.
+        let placed = place(shown, &image(100, 1300, 800, 80, (1920, 1440)));
+        assert!(close(placed, rect(210.0, 650.0, 400.0, 40.0)), "{placed:?}");
+    }
+
+    #[test]
+    fn crop_and_aspect_place_the_picture() {
+        let window = rect(0.0, 0.0, 1280.0, 720.0);
+        let hd = size(DevicePixels(1920), DevicePixels(1080));
+        // Nothing asked: the frame fits the window.
+        let (shown, whole) = layout(window, hd, None, None);
+        assert!(close(shown, window) && close(whole, window));
+        // A 2.35:1 crop keeps the middle: bars above and below, the frame's full width.
+        let (shown, whole) = layout(window, hd, Some(2.35), None);
+        let height = 1280.0 / 2.35;
+        assert!(close(
+            shown,
+            rect(0.0, (720.0 - height) / 2.0, 1280.0, height)
+        ));
+        assert!(close(whole, window), "{whole:?}");
+        // A 4:3 crop of 16:9 trims the sides; the kept middle fills the window's height.
+        let (shown, whole) = layout(window, hd, Some(4.0 / 3.0), None);
+        assert!(close(shown, rect(160.0, 0.0, 960.0, 720.0)));
+        assert!(close(whole, rect(0.0, 0.0, 1280.0, 720.0)), "{whole:?}");
+        // A 4:3 aspect squeezes the whole frame into a 4:3 box.
+        let (shown, whole) = layout(window, hd, None, Some(4.0 / 3.0));
+        assert!(close(shown, rect(160.0, 0.0, 960.0, 720.0)) && close(whole, shown));
+        // Both: the 4:3 middle, stretched to 2:1.
+        let (shown, whole) = layout(window, hd, Some(4.0 / 3.0), Some(2.0));
+        assert!(close(shown, rect(0.0, 40.0, 1280.0, 640.0)));
+        // The 1440 px middle is scaled to 1280, so the 1920 px frame is 1706.67 wide, 213.33 left of the window.
         assert!(
-            close(wide.origin.x, 0.0) && close(wide.origin.y, 218.75),
-            "{wide:?}"
+            close(whole, rect(-213.333, 40.0, 1706.667, 640.0)),
+            "{whole:?}"
         );
-        let tall = fit(window, 500, 1000);
-        assert!(
-            close(tall.size.width, 500.0) && close(tall.origin.x, 250.0),
-            "{tall:?}"
-        );
-        assert_eq!(fit(window, 0, 10), window);
+        // Bad shapes are ignored rather than dividing by zero.
+        assert_eq!(shape(Some(0.0)), None);
+        assert_eq!(shape(Some(f32::NAN)), None);
+        assert_eq!(shape(Some(-1.0)), None);
+        assert_eq!(shape(Some(1.5)), Some(1.5));
     }
 }

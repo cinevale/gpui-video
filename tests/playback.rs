@@ -4,18 +4,11 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{H264, HEVC, media, poll_until};
+use common::{H264, HEVC, MKV, media, open_muted, poll_until};
 use gpui_video::convert::{Colour, Matrix, Range};
 use gpui_video::{Player, Source, State};
 
 const OPEN: Duration = Duration::from_secs(15);
-
-fn open_muted(name: &str) -> Option<Player> {
-    let path = media(name)?;
-    let mut player = Player::open(&Source::Path(path), None, None).expect("valid source");
-    player.set_muted(true);
-    Some(player)
-}
 
 #[test]
 fn opens_paused_with_ffprobes_duration_and_tracks() {
@@ -42,6 +35,37 @@ fn opens_paused_with_ffprobes_duration_and_tracks() {
     player.select_audio_track(second).expect("listed track");
 }
 
+/// Switching the audio track reaches the decoder: with an audio device, lumina publishes the new selection only
+/// after its audio decoder opened the new stream (frame_queue.rs:1189-1197), and playback goes on from there.
+#[test]
+fn switching_audio_tracks_changes_the_decoded_stream() {
+    let Some(mut player) = open_muted(MKV) else {
+        return;
+    };
+    player.play();
+    poll_until(&mut player, OPEN, "playing", |p, frames| {
+        frames.len() > 5 && p.audio_tracks().len() == 2
+    });
+    let (first, second) = (
+        player.audio_tracks()[0].index,
+        player.audio_tracks()[1].index,
+    );
+    assert_ne!(player.selected_audio_track(), Some(second));
+    player.select_audio_track(second).expect("listed track");
+    poll_until(&mut player, OPEN, "the AC-3 track decoding", |p, _| {
+        p.selected_audio_track() == Some(second)
+    });
+    let at = player.position();
+    poll_until(&mut player, OPEN, "playback after the switch", |p, _| {
+        p.position() > at + Duration::from_secs(1)
+    });
+    player.select_audio_track(first).expect("listed track");
+    poll_until(&mut player, OPEN, "back to the MP3 track", |p, _| {
+        p.selected_audio_track() == Some(first)
+    });
+    assert!(player.select_audio_track(99).is_err());
+}
+
 #[test]
 fn frames_arrive_in_order_with_colour() {
     let Some(mut player) = open_muted(H264) else {
@@ -63,9 +87,16 @@ fn frames_arrive_in_order_with_colour() {
         (frame.colour.matrix, frame.colour.range),
         (Matrix::Bt709, Range::Limited)
     );
-    let bgra = frame.to_bgra().expect("CPU frame");
-    assert_eq!(bgra.len(), 1920 * 1080 * 4);
-    assert!(bgra.iter().any(|&b| b != bgra[0]), "a uniform frame");
+    let surface = frame.to_surface().expect("CPU frame");
+    #[allow(irrefutable_let_patterns, reason = "PixelBuffer exists on macOS only")]
+    let gpui::VideoImage::Cpu(planes) = &surface.image else {
+        unreachable!("software decoding gives CPU frames")
+    };
+    assert_eq!(planes.y().len(), 1920 * 1080);
+    assert!(
+        planes.y().iter().any(|&b| b != planes.y()[0]),
+        "a uniform frame"
+    );
 }
 
 #[test]
@@ -78,9 +109,79 @@ fn hevc_plays() {
         frames.len() >= 30
     });
     assert!(frames.windows(2).all(|w| w[0].pts < w[1].pts));
-    frames[29].to_bgra().expect("CPU frame");
+    frames[29].to_surface().expect("CPU frame");
     // A file with no sound: the position follows the frames (lumina's own clock read 0.8 s after 6 s here).
     assert_eq!(player.position(), frames[29].pts);
+}
+
+/// Regression: a clip without sound ran ~330 ms ahead of the wall clock after every play (lumina hands such frames
+/// out early; `Player::due` has the details), which a 2 s window saw as playing 16% fast. Two stretches with a
+/// pause between, since each play re-anchored lumina's pacing.
+#[test]
+fn a_silent_clip_plays_in_real_time() {
+    let Some(mut player) = open_muted(HEVC) else {
+        return;
+    };
+    for stretch in 0..2 {
+        player.play();
+        let mut start = None;
+        let frames = poll_until(&mut player, OPEN, "2 s of playback", |_, frames| {
+            let Some(first) = frames.first() else {
+                return false;
+            };
+            let (at, _) = *start.get_or_insert((Instant::now(), first.pts));
+            at.elapsed() >= Duration::from_secs(2)
+        });
+        let (at, first) = start.expect("a first frame");
+        let wall = at.elapsed();
+        let media = frames.last().expect("frames").pts.saturating_sub(first);
+        eprintln!("stretch {stretch}: {media:?} of media in {wall:?}");
+        // Two frames at 30 fps, plus the 4 ms poll. Only ahead is checked: behind is decoding falling behind
+        // under load (the other tests in this binary run at the same time), not this bug.
+        assert!(
+            media <= wall + Duration::from_millis(70),
+            "stretch {stretch}: {media:?} of media in {wall:?} of wall time"
+        );
+        player.pause();
+    }
+}
+
+/// Regression: lumina seeks asynchronously, so a frame decoded before the seek reached its decode thread could be
+/// handed out after it: the preview frame at 0 s, with a 10 s start, when its decode thread was still in its
+/// metadata wait (frame_queue.rs:633-676, where commands wait). Three players at once make that wait likelier.
+/// lumina's seeks are exact, so no frame after a seek may be earlier than its target.
+#[test]
+fn no_frame_from_before_a_seek() {
+    let Some(path) = media(H264) else { return };
+    let start = Duration::from_secs(10);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                let mut player = Player::open(&Source::Path(path.clone()), Some(start), None)
+                    .expect("valid source");
+                player.set_muted(true);
+                player.play();
+                let frames = poll_until(&mut player, OPEN, "a first frame", |_, f| !f.is_empty());
+                assert!(
+                    frames[0].pts + Duration::from_millis(1) >= start,
+                    "first frame at {:?}",
+                    frames[0].pts
+                );
+                for target in [20, 5, 25, 1] {
+                    let target = Duration::from_secs(target);
+                    player.seek(target);
+                    let frames = poll_until(&mut player, OPEN, "a frame after the seek", |_, f| {
+                        !f.is_empty()
+                    });
+                    assert!(
+                        frames[0].pts + Duration::from_millis(1) >= target,
+                        "seek to {target:?}: first frame at {:?}",
+                        frames[0].pts
+                    );
+                }
+            });
+        }
+    });
 }
 
 #[test]

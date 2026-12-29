@@ -1,0 +1,864 @@
+//! Subtitles: the source's own tracks, files added by the user (mpv's `sub-add`), and files beside the video with
+//! the same name (`sub-auto`). Text formats (ASS/SSA with their full styling; SRT, `WebVTT` and others through
+//! `FFmpeg`'s conversion to ASS, for one look) are drawn by libass; bitmap formats (PGS, DVD, DVB) are decoded by
+//! `FFmpeg` into images. Either way the result is a BGRA [`SubtitleImage`] for the current video position, which
+//! [`VideoView`](crate::VideoView) draws over the picture.
+//!
+//! Threads: a track's packets are read and decoded on a reader thread owned by the [`Player`](crate::Player)
+//! (stopped and joined when the track changes or the player is dropped), a little ahead of the position;
+//! rendering happens on the player's own thread.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use ffmpeg_next as ffmpeg;
+use lumina_video_core::media_backend::{ContainerInfo, StreamKind};
+
+use crate::ass::Ass;
+use crate::ff;
+
+/// A subtitle track the player can show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleTrack {
+    /// Stable for the player's life: give it to [`Player::select_subtitle_track`](crate::Player).
+    pub id: u32,
+    /// Language tag, as the file says it (e.g. `eng`, or `en` from a file name like `film.en.srt`).
+    pub language: Option<String>,
+    /// The track's title, if the file names it.
+    pub title: Option<String>,
+    /// `FFmpeg`'s codec name (`subrip`, `ass`, `hdmv_pgs_subtitle`...), when known before the track is opened.
+    pub codec: Option<String>,
+    /// A picture-based format (PGS, DVD, DVB).
+    pub bitmap: bool,
+    /// Marked as the default track.
+    pub default: bool,
+    /// Marked as forced (only the parts in another language).
+    pub forced: bool,
+    /// The file it comes from, for an added or auto-loaded file; `None` for the source's own tracks.
+    pub file: Option<PathBuf>,
+}
+
+/// A rendered subtitle: `width * height` straight-alpha BGRA pixels placed at `(x, y)` in a `canvas`-sized
+/// picture, which maps onto the area where the video is shown. A new `bgra` allocation means a new picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleImage {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Left edge in the canvas.
+    pub x: u32,
+    /// Top edge in the canvas.
+    pub y: u32,
+    /// The picture's coordinate space: the display size for text, the subtitle's own canvas for bitmaps.
+    pub canvas: (u32, u32),
+    /// The pixels.
+    pub bgra: Arc<[u8]>,
+}
+
+/// How far ahead of the position the reader decodes: what a slow read can absorb before a cue shows late.
+const READ_AHEAD: Duration = Duration::from_secs(30);
+/// Where the reader starts after a seek, before its target, to pick up cues already showing there.
+// shortcut: a cue that started more than this before the seek target isn't shown (mpv refreshes from its cache);
+// read further back if long cues turn up.
+const LOOKBACK: Duration = Duration::from_secs(10);
+/// Decoded cues waiting for the player. Full: the reader waits (backpressure), at most `READ_AHEAD`'s worth.
+const CUE_QUEUE: usize = 256;
+/// Bitmap cues kept in memory; the oldest go first.
+const MAX_PICTURES: usize = 128;
+/// The largest subtitle file we open (a full SRT or ASS file is far smaller; the cap bounds a hostile one).
+pub const MAX_FILE_BYTES: u64 = 64 << 20;
+/// File names that load by themselves beside a video, at most this many.
+const MAX_BESIDE: usize = 32;
+const EXTENSIONS: [&str; 5] = ["srt", "ass", "ssa", "vtt", "sup"];
+
+/// Where a track's packets come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Origin {
+    /// The stream with this index in the source.
+    Embedded(usize),
+    /// A file of its own.
+    File(PathBuf),
+}
+
+/// The source's subtitle tracks as lumina's demuxer lists them, with their stream indexes.
+pub(crate) fn embedded_tracks(info: &ContainerInfo) -> Vec<(SubtitleTrack, usize)> {
+    info.streams_of(StreamKind::Subtitle)
+        .map(|s| {
+            let track = SubtitleTrack {
+                id: 0,
+                language: s.language.clone(),
+                title: s.title.clone(),
+                codec: Some(s.codec.clone()),
+                bitmap: s.bitmap_subtitle,
+                default: s.default,
+                forced: s.forced,
+                file: None,
+            };
+            (track, s.index)
+        })
+        .collect()
+}
+
+/// Subtitle files beside `video` that belong to it (mpv's `sub-auto`): `<name>.srt`, `.ass`, `.ssa`, `.vtt` or
+/// `.sup`, with language and flags allowed between (`film.en.srt`, `film.fr.forced.ass`). Sorted by name. Runs on
+/// the probe thread: it lists a folder, which may be slow on a network drive.
+pub(crate) fn beside(video: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(stem)) = (video.parent(), video.file_stem().and_then(|s| s.to_str()))
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|path| {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            let Some(rest) = name.strip_prefix(stem).and_then(|r| r.strip_prefix('.')) else {
+                return false;
+            };
+            let extension = rest.rsplit('.').next().unwrap_or(rest).to_ascii_lowercase();
+            EXTENSIONS.contains(&extension.as_str()) && path.is_file()
+        })
+        .take(MAX_BESIDE * 4)
+        .collect();
+    found.sort();
+    found.truncate(MAX_BESIDE);
+    found
+}
+
+/// A track for a subtitle file: its language from the name (`film.en.srt`), forced if the name says so.
+fn file_track(path: &Path) -> SubtitleTrack {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let parts: Vec<&str> = name.split('.').collect();
+    // Between the video's name and the extension: language and flags.
+    let middle = parts.get(1..parts.len().saturating_sub(1)).unwrap_or(&[]);
+    let language = middle
+        .iter()
+        .find(|p| (2..=3).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphabetic()))
+        .map(|p| p.to_ascii_lowercase());
+    SubtitleTrack {
+        id: 0,
+        language,
+        title: None,
+        codec: None,
+        bitmap: name.to_ascii_lowercase().ends_with(".sup"),
+        default: false,
+        forced: middle.iter().any(|p| p.eq_ignore_ascii_case("forced")),
+        file: Some(path.to_path_buf()),
+    }
+}
+
+/// Why a subtitle file or track wasn't used.
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+pub enum SubtitleError {
+    /// No track with that id.
+    #[error("no subtitle track {0}")]
+    NoSuchTrack(u32),
+    /// The file isn't there, isn't a file, or is larger than [`MAX_FILE_BYTES`].
+    #[error("can't use this subtitle file: {0}")]
+    BadFile(String),
+    /// The track couldn't be read or decoded; the message says why.
+    #[error("the subtitles couldn't be read: {0}")]
+    Read(String),
+}
+
+/// The player's subtitle tracks and the one being shown.
+pub(crate) struct Subtitles {
+    tracks: Vec<(SubtitleTrack, Origin)>,
+    selected: Option<u32>,
+    active: Option<Active>,
+    error: Option<SubtitleError>,
+}
+
+impl Subtitles {
+    pub(crate) fn new() -> Self {
+        Self {
+            tracks: Vec::new(),
+            selected: None,
+            active: None,
+            error: None,
+        }
+    }
+
+    /// Adds the source's tracks and the files beside it, once probed, and picks one as mpv would without a
+    /// language preference: a file beside the video first, else a track marked default (or forced).
+    pub(crate) fn found(
+        &mut self,
+        embedded: Vec<(SubtitleTrack, usize)>,
+        beside: Vec<PathBuf>,
+    ) -> Option<u32> {
+        for (track, stream) in embedded {
+            self.push(track, Origin::Embedded(stream));
+        }
+        let mut first_file = None;
+        for path in beside {
+            let id = self.push(file_track(&path), Origin::File(path));
+            first_file.get_or_insert(id);
+        }
+        if self.selected.is_some() {
+            // Chosen before the source finished opening (a file added at once): that choice stands.
+            return None;
+        }
+        first_file.or_else(|| {
+            self.tracks
+                .iter()
+                .find(|(t, _)| t.default || t.forced)
+                .map(|(t, _)| t.id)
+        })
+    }
+
+    fn push(&mut self, mut track: SubtitleTrack, origin: Origin) -> u32 {
+        // Ids from 1, as mpv numbers tracks; a player won't see 2^32 tracks.
+        let id = u32::try_from(self.tracks.len() + 1).unwrap_or(u32::MAX);
+        track.id = id;
+        self.tracks.push((track, origin));
+        id
+    }
+
+    pub(crate) fn tracks(&self) -> Vec<SubtitleTrack> {
+        self.tracks.iter().map(|(t, _)| t.clone()).collect()
+    }
+
+    pub(crate) fn selected(&self) -> Option<u32> {
+        self.selected
+    }
+
+    pub(crate) fn error(&self) -> Option<SubtitleError> {
+        self.error.clone()
+    }
+
+    /// Adds a subtitle file as a track (mpv's `sub-add`), returning its id.
+    pub(crate) fn add(&mut self, path: &Path) -> Result<u32, SubtitleError> {
+        let meta = std::fs::metadata(path).map_err(|e| SubtitleError::BadFile(e.to_string()))?;
+        if !meta.is_file() {
+            return Err(SubtitleError::BadFile("not a file".into()));
+        }
+        if meta.len() > MAX_FILE_BYTES {
+            return Err(SubtitleError::BadFile(format!(
+                "larger than {} MiB",
+                MAX_FILE_BYTES >> 20
+            )));
+        }
+        if path.to_str().is_none_or(|p| p.contains('\0')) {
+            return Err(SubtitleError::BadFile("the path isn't valid UTF-8".into()));
+        }
+        Ok(self.push(file_track(path), Origin::File(path.to_path_buf())))
+    }
+
+    /// Shows track `id` from `position` (`None` turns subtitles off). `source` is the URL lumina plays.
+    pub(crate) fn select(
+        &mut self,
+        id: Option<u32>,
+        source: &str,
+        position: Duration,
+    ) -> Result<(), SubtitleError> {
+        let origin = match id {
+            Some(id) => Some(
+                self.tracks
+                    .iter()
+                    .find(|(t, _)| t.id == id)
+                    .map(|(_, o)| o.clone())
+                    .ok_or(SubtitleError::NoSuchTrack(id))?,
+            ),
+            None => None,
+        };
+        // Dropping the old reader stops and joins its thread.
+        self.active = None;
+        self.error = None;
+        self.selected = id;
+        if let Some(origin) = origin {
+            self.active = Some(Active::start(origin, source, position)?);
+        }
+        Ok(())
+    }
+
+    /// The position jumped: the reader starts again from there.
+    pub(crate) fn seek(&mut self, position: Duration) {
+        if let Some(active) = &mut self.active {
+            active.seek(position);
+        }
+    }
+
+    /// The subtitle showing at `position`, for a video shown at `display` pixels and stored at `video` pixels.
+    pub(crate) fn image(
+        &mut self,
+        position: Duration,
+        display: (u32, u32),
+        video: (u32, u32),
+    ) -> Option<SubtitleImage> {
+        let active = self.active.as_mut()?;
+        if let Err(e) = active.take_cues(position) {
+            self.error = Some(e);
+        }
+        active.image(position, display, video)
+    }
+}
+
+/// What the reader thread sends.
+enum Cue {
+    /// The ASS script header, first, for a text track.
+    Header(Vec<u8>),
+    /// A text event: a Matroska-style ASS line, from `start_ms` for `duration_ms`.
+    Text {
+        start_ms: i64,
+        duration_ms: i64,
+        line: String,
+    },
+    /// A bitmap subtitle from `start` (until `end`, or the next one); no image clears the screen.
+    Picture(Picture),
+    /// Reading stopped for good: the track can't be read.
+    Failed(String),
+}
+
+#[derive(Clone)]
+struct Picture {
+    start: Duration,
+    end: Option<Duration>,
+    image: Option<SubtitleImage>,
+}
+
+/// The track being shown: its reader, and what has been decoded so far.
+struct Active {
+    reader: Reader,
+    ass: Option<Ass>,
+    // Text events by start and text, so cues read again after a seek aren't drawn twice.
+    seen: HashSet<(i64, String)>,
+    // Bitmap cues by start time.
+    pictures: Vec<Picture>,
+    // The last image libass drew and what for (time, size), so an unchanged one is handed out again.
+    drawn: Option<(i64, (u32, u32), Option<SubtitleImage>)>,
+}
+
+impl Active {
+    fn start(origin: Origin, source: &str, position: Duration) -> Result<Self, SubtitleError> {
+        let (location, stream) = match origin {
+            Origin::Embedded(stream) => (
+                lumina_video_core::ffmpeg_media::input_location(source).into_owned(),
+                Some(stream),
+            ),
+            Origin::File(path) => (path.to_string_lossy().into_owned(), None),
+        };
+        Ok(Self {
+            reader: Reader::spawn(location, stream, position)?,
+            ass: None,
+            seen: HashSet::new(),
+            pictures: Vec::new(),
+            drawn: None,
+        })
+    }
+
+    fn seek(&mut self, position: Duration) {
+        self.reader.seek(position);
+        // Bitmap cues are read again from the new place; text events stay in libass (deduplicated).
+        self.pictures.clear();
+    }
+
+    /// Takes what the reader decoded so far, and tells it where playback is.
+    fn take_cues(&mut self, position: Duration) -> Result<(), SubtitleError> {
+        self.reader.playhead.store(
+            u64::try_from(position.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        loop {
+            let cue = match self.reader.cues.try_recv() {
+                Ok(cue) => cue,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return Ok(()),
+            };
+            match cue {
+                Cue::Header(header) => {
+                    self.ass = Some(
+                        Ass::new(&header)
+                            .ok_or_else(|| SubtitleError::Read("libass couldn't start".into()))?,
+                    );
+                }
+                Cue::Text {
+                    start_ms,
+                    duration_ms,
+                    line,
+                } => self.add_text(start_ms, duration_ms, &line),
+                Cue::Picture(picture) => self.add_picture(picture, position),
+                Cue::Failed(why) => return Err(SubtitleError::Read(why)),
+            }
+        }
+    }
+
+    fn add_text(&mut self, start_ms: i64, duration_ms: i64, line: &str) {
+        let Some(ass) = self.ass.as_mut() else {
+            return;
+        };
+        // FFmpeg numbers events per decoder run (ReadOrder, the first field), so the same cue decoded again after
+        // a seek gets a new number: dedupe on the rest, and number them ourselves.
+        let text = line.split_once(',').map_or(line, |(_, rest)| rest);
+        if !self.seen.insert((start_ms, text.to_owned())) {
+            return;
+        }
+        let line = format!("{},{text}", self.seen.len());
+        ass.add_event(line.as_bytes(), start_ms, duration_ms);
+        self.drawn = None;
+    }
+
+    fn add_picture(&mut self, picture: Picture, position: Duration) {
+        let at = self.pictures.partition_point(|p| p.start < picture.start);
+        if self
+            .pictures
+            .get(at)
+            .is_some_and(|p| p.start == picture.start)
+        {
+            return;
+        }
+        self.pictures.insert(at, picture);
+        // Keep the ones around the position; drop the oldest past the cap.
+        let keep_from = position.saturating_sub(LOOKBACK);
+        let old = self
+            .pictures
+            .iter()
+            .take_while(|p| p.end.is_some_and(|end| end < keep_from))
+            .count();
+        self.pictures
+            .drain(..old.max(self.pictures.len().saturating_sub(MAX_PICTURES)));
+    }
+
+    fn image(
+        &mut self,
+        position: Duration,
+        display: (u32, u32),
+        video: (u32, u32),
+    ) -> Option<SubtitleImage> {
+        if let Some(ass) = self.ass.as_mut() {
+            let now = i64::try_from(position.as_millis()).unwrap_or(i64::MAX);
+            if let Some((at, size, image)) = &self.drawn
+                && *at == now
+                && *size == display
+            {
+                return image.clone();
+            }
+            let (bgra, changed) = ass.render(now, display, video);
+            let keep = !changed
+                && self
+                    .drawn
+                    .as_ref()
+                    .is_some_and(|(_, size, _)| *size == display);
+            let image = if keep {
+                self.drawn.as_ref().and_then(|(_, _, image)| image.clone())
+            } else {
+                bgra.map(|bgra| SubtitleImage {
+                    width: display.0,
+                    height: display.1,
+                    x: 0,
+                    y: 0,
+                    canvas: display,
+                    bgra: bgra.into(),
+                })
+            };
+            self.drawn = Some((now, display, image.clone()));
+            return image;
+        }
+        // The last bitmap cue that started by now, while it lasts (until its end, or the next cue).
+        let at = self.pictures.partition_point(|p| p.start <= position);
+        let current = self.pictures.get(at.checked_sub(1)?)?;
+        let ends = current
+            .end
+            .or_else(|| self.pictures.get(at).map(|next| next.start));
+        if ends.is_some_and(|end| position >= end) {
+            return None;
+        }
+        current.image.clone()
+    }
+}
+
+/// The reader thread and its channels. Dropping it stops and joins the thread.
+// Field order is drop order: the cue receiver goes before the thread is joined (Drop), so a reader blocked on a
+// full queue wakes up with an error and exits.
+struct Reader {
+    cues: Receiver<Cue>,
+    seeks: SyncSender<Duration>,
+    playhead: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Reader {
+    fn spawn(
+        location: String,
+        stream: Option<usize>,
+        position: Duration,
+    ) -> Result<Self, SubtitleError> {
+        let (cue_tx, cues) = sync_channel(CUE_QUEUE);
+        // One pending seek is enough: a newer one replaces it (Reader::seek drops the send when full).
+        let (seeks, seek_rx) = sync_channel(4);
+        let playhead = Arc::new(AtomicU64::new(
+            u64::try_from(position.as_micros()).unwrap_or(u64::MAX),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (playhead, stop) = (Arc::clone(&playhead), Arc::clone(&stop));
+            std::thread::Builder::new()
+                .name("gpui-video subtitles".into())
+                .spawn(move || {
+                    let failed = read(
+                        &location, stream, position, &stop, &playhead, &seek_rx, &cue_tx,
+                    );
+                    if let Err(why) = failed {
+                        // The player may be gone already; then nobody needs to know.
+                        let _ = cue_tx.send(Cue::Failed(why));
+                    }
+                })
+                .map_err(|e| SubtitleError::Read(e.to_string()))?
+        };
+        Ok(Self {
+            cues,
+            seeks,
+            playhead,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn seek(&self, position: Duration) {
+        // A full queue means seeks are already waiting; the reader takes the newest, and the player sends the
+        // position again with every frame.
+        let _ = self.seeks.try_send(position);
+        self.playhead.store(
+            u64::try_from(position.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Unblock a reader waiting to send: replace the receiver so the old one drops now.
+        let (_, closed) = sync_channel(0);
+        drop(std::mem::replace(&mut self.cues, closed));
+        if let Some(thread) = self.thread.take() {
+            // A reader that panicked has nothing left to clean up.
+            let _ = thread.join();
+        }
+    }
+}
+
+fn us(d: Duration) -> i64 {
+    i64::try_from(d.as_micros()).unwrap_or(i64::MAX)
+}
+
+/// Where lumina's position 0 is in the source, in ms: the earliest audio or video start (`ContainerInfo::origin`).
+pub(crate) fn origin_ms(input: &ffmpeg::format::context::Input) -> i64 {
+    input
+        .streams()
+        .filter(|s| {
+            matches!(
+                s.parameters().medium(),
+                ffmpeg::media::Type::Video | ffmpeg::media::Type::Audio
+            )
+        })
+        .filter_map(|s| {
+            ms(
+                Some(s.start_time()).filter(|&t| t != ffmpeg::ffi::AV_NOPTS_VALUE),
+                s.time_base(),
+            )
+        })
+        .min()
+        .unwrap_or(0)
+}
+
+/// Milliseconds of `ticks` in `base`, or `None` if unset.
+fn ms(ticks: Option<i64>, base: ffmpeg::Rational) -> Option<i64> {
+    let ticks = i128::from(ticks?);
+    let (num, den) = (i128::from(base.numerator()), i128::from(base.denominator()));
+    if den == 0 {
+        return None;
+    }
+    i64::try_from(ticks * num * 1000 / den).ok()
+}
+
+/// The reader thread: opens `location`, decodes the subtitle stream (`stream`, or the first one) and sends cues
+/// until stopped, keeping `READ_AHEAD` ahead of the playhead and starting again after each seek.
+fn read(
+    location: &str,
+    stream: Option<usize>,
+    position: Duration,
+    stop: &Arc<AtomicBool>,
+    playhead: &AtomicU64,
+    seeks: &Receiver<Duration>,
+    cues: &SyncSender<Cue>,
+) -> Result<(), String> {
+    ffmpeg::init().map_err(|e| e.to_string())?;
+    // shortcut: a second, demux-only open of the source (as the colour probe does), because lumina gives no access
+    // to its demuxer's subtitle packets: a network source is fetched twice. Read lumina's packets when it can.
+    let interrupt = Arc::clone(stop);
+    let mut input =
+        ffmpeg::format::input_with_interrupt(location, move || interrupt.load(Ordering::Acquire))
+            .map_err(|e| format!("can't open: {e}"))?;
+    let chosen = match stream {
+        Some(index) => input.stream(index),
+        None => input.streams().best(ffmpeg::media::Type::Subtitle),
+    }
+    .ok_or("no subtitle stream")?;
+    let (index, base) = (chosen.index(), chosen.time_base());
+    let context =
+        ffmpeg::codec::Context::from_parameters(chosen.parameters()).map_err(|e| e.to_string())?;
+    let mut decoder = context
+        .decoder()
+        .subtitle()
+        .map_err(|e| format!("no decoder: {e}"))?;
+    // lumina puts the earliest audio or video start at 0 (ContainerInfo::origin): so do we, for embedded tracks.
+    let origin_ms = if stream.is_some() {
+        origin_ms(&input)
+    } else {
+        0
+    };
+    if let Some(header) = ff::subtitle_header(&decoder) {
+        cues.send(Cue::Header(header)).map_err(|_| "player gone")?;
+    }
+    // From the start there's nothing to seek to (and a seek there can skip a .sup file's first segment).
+    let mut pending = Some(position).filter(|p| !p.is_zero());
+    let mut last_ms: Option<i64> = None;
+    let mut ended = false;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        while let Ok(newer) = seeks.try_recv() {
+            pending = Some(newer);
+        }
+        if let Some(target) = pending.take() {
+            let from = us(target.saturating_sub(LOOKBACK)) + origin_ms * 1000;
+            // A source that can't seek is read on from where it is; cues before that are missed.
+            let _ = input.seek(from, ..from);
+            decoder.flush();
+            last_ms = None;
+            ended = false;
+        }
+        let limit = i64::try_from(playhead.load(Ordering::Relaxed) / 1000)
+            .unwrap_or(i64::MAX)
+            .saturating_add(i64::try_from(READ_AHEAD.as_millis()).unwrap_or(i64::MAX));
+        if ended || last_ms.is_some_and(|at| at > limit) {
+            // Far enough ahead (or at the end): wait for a seek, or for the playhead to move on.
+            match seeks.recv_timeout(Duration::from_millis(100)) {
+                Ok(target) => pending = Some(target),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+            continue;
+        }
+        let mut packet = ffmpeg::Packet::empty();
+        match packet.read(&mut input) {
+            Ok(()) => {}
+            Err(ffmpeg::Error::Eof) => {
+                ended = true;
+                continue;
+            }
+            Err(_) if stop.load(Ordering::Acquire) => return Ok(()),
+            Err(e) => return Err(format!("read: {e}")),
+        }
+        if packet.stream() != index {
+            continue;
+        }
+        let Some(start_ms) = ms(packet.pts().or(packet.dts()), base).map(|t| t - origin_ms) else {
+            continue;
+        };
+        last_ms = Some(start_ms);
+        let mut subtitle = ffmpeg::Subtitle::new();
+        // A packet the decoder rejects is skipped, as players do with damaged subtitles.
+        if !decoder.decode(&packet, &mut subtitle).unwrap_or(false) {
+            continue;
+        }
+        for cue in cues_of(
+            &subtitle,
+            &decoder,
+            start_ms,
+            ms(Some(packet.duration()), base),
+        ) {
+            cues.send(cue).map_err(|_| "player gone")?;
+        }
+    }
+}
+
+/// The cues in one decoded subtitle that started at `start_ms` (its packet's time) and lasts `packet_ms`.
+fn cues_of(
+    subtitle: &ffmpeg::Subtitle,
+    decoder: &ffmpeg::decoder::Subtitle,
+    start_ms: i64,
+    packet_ms: Option<i64>,
+) -> Vec<Cue> {
+    let start_ms = start_ms + i64::from(subtitle.start());
+    let shown_ms = i64::from(subtitle.end()).saturating_sub(i64::from(subtitle.start()));
+    let mut out = Vec::new();
+    let mut bitmaps = Vec::new();
+    for rect in subtitle.rects() {
+        match rect {
+            ffmpeg::subtitle::Rect::Ass(ass) => out.push(Cue::Text {
+                start_ms,
+                duration_ms: packet_ms.filter(|&d| d > 0).unwrap_or(shown_ms),
+                line: ass.get().to_owned(),
+            }),
+            ffmpeg::subtitle::Rect::Text(text) => out.push(Cue::Text {
+                start_ms,
+                duration_ms: packet_ms.filter(|&d| d > 0).unwrap_or(shown_ms),
+                line: format!("0,0,Default,,0,0,0,,{}", text.get().replace('\n', "\\N")),
+            }),
+            ffmpeg::subtitle::Rect::Bitmap(bitmap) => bitmaps.extend(ff::bitmap(&bitmap)),
+            ffmpeg::subtitle::Rect::None(_) => {}
+        }
+    }
+    if out.is_empty() {
+        // A bitmap cue, or an empty one (PGS's "clear the screen").
+        let start = Duration::from_millis(u64::try_from(start_ms).unwrap_or(0));
+        let end = (shown_ms > 0 && subtitle.end() != u32::MAX)
+            .then(|| start + Duration::from_millis(shown_ms.unsigned_abs()));
+        let canvas = ff::canvas_size(decoder);
+        out.push(Cue::Picture(Picture {
+            start,
+            end,
+            image: compose(&bitmaps, canvas),
+        }));
+    }
+    out
+}
+
+/// One image holding every rectangle of a bitmap cue (their bounding box), in `canvas` (or their own extent).
+fn compose(rects: &[ff::Bitmap], canvas: Option<(u32, u32)>) -> Option<SubtitleImage> {
+    let left = rects.iter().map(|r| r.x).min()?;
+    let top = rects.iter().map(|r| r.y).min()?;
+    let right = rects.iter().map(|r| r.x.saturating_add(r.width)).max()?;
+    let bottom = rects.iter().map(|r| r.y.saturating_add(r.height)).max()?;
+    let (width, height) = (right - left, bottom - top);
+    let canvas = canvas.unwrap_or((right, bottom));
+    let mut bgra = vec![0u8; width as usize * height as usize * 4];
+    for rect in rects {
+        let row_bytes = rect.width as usize * 4;
+        for (row, pixels) in rect.bgra.chunks(row_bytes).enumerate() {
+            let at = ((rect.y - top) as usize + row) * width as usize + (rect.x - left) as usize;
+            if let Some(target) = bgra.get_mut(at * 4..at * 4 + pixels.len()) {
+                target.copy_from_slice(pixels);
+            }
+        }
+    }
+    Some(SubtitleImage {
+        width,
+        height,
+        x: left,
+        y: top,
+        canvas,
+        bgra: bgra.into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_beside_a_video_are_found_by_name() {
+        let dir = std::env::temp_dir().join(format!("gpui-video-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        for name in [
+            "film.mkv",
+            "film.srt",
+            "film.en.srt",
+            "film.fr.forced.ASS",
+            "film.vtt",
+            "film.txt",
+            "films.srt",
+            "other.srt",
+        ] {
+            std::fs::write(dir.join(name), b"x").expect("write");
+        }
+        std::fs::create_dir_all(dir.join("film.dir.srt")).expect("a folder named like a subtitle");
+        let found: Vec<String> = beside(&dir.join("film.mkv"))
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            found,
+            ["film.en.srt", "film.fr.forced.ASS", "film.srt", "film.vtt"]
+        );
+        let track = file_track(&dir.join("film.fr.forced.ASS"));
+        assert_eq!(
+            (track.language.as_deref(), track.forced),
+            (Some("fr"), true)
+        );
+        assert_eq!(file_track(&dir.join("film.srt")).language, None);
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn bitmap_rects_compose_into_their_bounding_box() {
+        let rect = |x, y, colour: u8| ff::Bitmap {
+            x,
+            y,
+            width: 2,
+            height: 1,
+            bgra: vec![colour; 8],
+        };
+        let image =
+            compose(&[rect(10, 20, 1), rect(13, 21, 2)], Some((720, 480))).expect("an image");
+        assert_eq!(
+            (image.x, image.y, image.width, image.height),
+            (10, 20, 5, 2)
+        );
+        assert_eq!(image.canvas, (720, 480));
+        assert_eq!(&image.bgra[..8], &[1; 8]);
+        assert_eq!(&image.bgra[20 + 12..20 + 20], &[2; 8]);
+        assert!(compose(&[], None).is_none());
+    }
+
+    #[test]
+    fn a_bitmap_cue_lasts_until_its_end_or_the_next() {
+        let picture = |start: u64, end: Option<u64>, shown: bool| Picture {
+            start: Duration::from_secs(start),
+            end: end.map(Duration::from_secs),
+            image: shown.then(|| SubtitleImage {
+                width: 1,
+                height: 1,
+                x: 0,
+                y: 0,
+                canvas: (1, 1),
+                bgra: vec![255; 4].into(),
+            }),
+        };
+        let (cue_tx, cues) = sync_channel(1);
+        drop(cue_tx);
+        let (seeks, _) = sync_channel(1);
+        let mut active = Active {
+            reader: Reader {
+                cues,
+                seeks,
+                playhead: Arc::new(AtomicU64::new(0)),
+                stop: Arc::new(AtomicBool::new(false)),
+                thread: None,
+            },
+            ass: None,
+            seen: HashSet::new(),
+            pictures: Vec::new(),
+            drawn: None,
+        };
+        let at = |secs: f64| Duration::from_secs_f64(secs);
+        active.add_picture(picture(1, Some(3), true), at(0.0));
+        active.add_picture(picture(5, None, true), at(0.0));
+        active.add_picture(picture(8, None, false), at(0.0));
+        let shows = |active: &mut Active, secs| active.image(at(secs), (1, 1), (1, 1)).is_some();
+        assert!(!shows(&mut active, 0.5));
+        assert!(shows(&mut active, 1.0) && shows(&mut active, 2.9));
+        assert!(!shows(&mut active, 3.0) && !shows(&mut active, 4.9));
+        assert!(shows(&mut active, 5.0) && shows(&mut active, 7.9));
+        assert!(!shows(&mut active, 8.0) && !shows(&mut active, 100.0));
+    }
+}
