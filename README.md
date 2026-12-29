@@ -10,16 +10,21 @@ Cinevale's own lumina providers (a torrent byte source, hardware decoding, colou
 
 **Status:** phase 3, Linux first. `Player` plays files and http(s) URLs through lumina (play, pause, seek, speed,
 volume, mute, start/end range, audio tracks) and tags every frame with the stream's colour (matrix, range, transfer,
-primaries); `VideoView` draws it in a GPUI window with the fork's `paint_surface`: each frame is repacked into 8-bit
-NV12 `CpuPlanes` and the renderer converts it to RGB with the frame's matrix and range. Checked on Linux (wgpu) with
+primaries); `VideoView` draws it in a GPUI window with the fork's `paint_surface`: each frame is repacked into NV12
+(8-bit) or P010 (10-bit) `CpuPlanes` and the renderer converts it to RGB with the frame's colour, tone mapping PQ and
+HLG to SDR (BT.2390, 203-nit white, 1000-nit peak assumed). Checked on Linux (wgpu) with
 H.264, HEVC 8 and 10-bit, VP9, AV1, MP4/WebM/MKV, BT.601 SD, PQ and HLG. Phase 3 adds the C++ player's rules:
 subtitles, paused-for-cache, recording, screenshots, crop and aspect, the RGBA fallback, and real-time pacing for
 clips without sound. Phase 4 (feature `torrents`) plays torrents while they download, through librqbit. Not yet:
 hardware frames, request headers, Windows, macOS.
 
 What doesn't show right yet, and why:
-- PQ and HLG frames show their code values as SDR (washed out), BT.2020 primaries show as BT.709, and 10-bit frames
-  are rounded to 8 bits: GPUI's `VideoSurface` carries only the matrix and range, and 8-bit NV12 (renderer step 5).
+- HDR is shown tone mapped to SDR on every display (no HDR output yet), assuming a 1000-nit peak: the stream's
+  mastering metadata isn't read or passed on. Display P3 primaries are drawn as BT.709 and BT.2020 constant luminance
+  as non-constant (`VideoSurface` has neither).
+- Screenshots (`VideoFrame::save_png`) of PQ and HLG frames are their code values, not tone mapped (washed out).
+- 10-bit frames cost a CPU repack to P010 every frame: 2.2-2.3 ms at 1080p, 8.4-9.2 ms at 4K here (`examples/play`
+  under Xvfb, against 1.05 and 3.9-4.05 ms for the 8-bit rounding it replaces).
 - Video that isn't 4:2:0 YUV at 8 or 10 bits (4:2:2, 4:4:4, 12-bit, and full-range "JPEG-style" streams) comes out
   of lumina as RGBA, converted with BT.601 whatever the stream says (its swscale context ignores the matrix,
   ffmpeg_media.rs:750-764); `VideoView` draws it through GPUI's image path (BGRA), so it plays, a copy per frame.
