@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lumina_video_core::colour::ColourInfo;
 use lumina_video_core::media_backend::{StreamKind, default_providers};
 use lumina_video_core::player::CorePlayer;
-use lumina_video_core::video::VideoState;
+use lumina_video_core::video::{VideoFrame as LuminaFrame, VideoState};
 
 pub use lumina_video_core::media_info::AudioTrack;
 
@@ -92,6 +92,10 @@ pub struct Player {
     // for files without sound (0.8 s after 6 s of a silent HEVC clip).
     shown: Option<Duration>,
     ended: bool,
+    // Our presentation clock for sources without sound (when, at which pts and at which speed it started), and a
+    // frame lumina handed out before it was due on it. Restarted by play, pause, seek and speed changes.
+    clock: Option<(Instant, Duration, f32)>,
+    held: Option<Arc<LuminaFrame>>,
 }
 
 impl Player {
@@ -135,6 +139,8 @@ impl Player {
             pending_seek: None,
             shown: None,
             ended: false,
+            clock: None,
+            held: None,
         })
     }
 
@@ -163,12 +169,16 @@ impl Player {
             return Ok(None);
         }
         self.core.sync_metadata_from_decode_thread();
-        let Some(frame) = self.core.poll_new_frame() else {
+        let Some(frame) = self.held.take().or_else(|| self.core.poll_new_frame()) else {
             if self.core.is_eos() && self.core.is_queue_empty() {
                 self.ended = true;
             }
             return Ok(None);
         };
+        if !self.due(&frame) {
+            self.held = Some(frame);
+            return Ok(None);
+        }
         if self.end.is_some_and(|end| frame.pts >= end) {
             self.core.pause();
             self.ended = true;
@@ -177,6 +187,28 @@ impl Player {
         self.shown = Some(frame.pts);
         let colour = self.colour();
         Ok(Some(VideoFrame::from_lumina(frame, colour)?))
+    }
+
+    /// Whether `frame` is due now. With sound, lumina's audio clock decides. Without it, lumina's scheduler runs
+    /// on the wall clock but takes frames up to 2.09 s ahead of it (`LIVE_BASE_AHEAD_TOLERANCE` +
+    /// `LIVE_ACCEPT_JITTER_TOLERANCE`, `frame_queue.rs:1492,1500,2686`), and its paced decoder releases each frame
+    /// 300 ms early (`PACING_LEAD`, `media_decoder.rs:333,349`), re-anchored on every play and seek
+    /// (`media_decoder.rs:933-947`): a silent clip jumped ~330 ms ahead each time. So we time those frames.
+    fn due(&mut self, frame: &LuminaFrame) -> bool {
+        let now = Instant::now();
+        let speed = self.core.speed();
+        let Some((started, from, _)) = self
+            .clock
+            .filter(|&(_, _, s)| (s - speed).abs() < f32::EPSILON)
+        else {
+            // lumina applies a speed change a little later (CorePlayer::sync_speed): restart from this frame.
+            self.clock = Some((now, frame.pts, speed));
+            return true;
+        };
+        if self.core.audio_handle().is_available() || self.state() != State::Playing {
+            return true;
+        }
+        now >= started + frame.pts.saturating_sub(from).div_f32(speed)
     }
 
     fn on_opened(&mut self) {
@@ -220,6 +252,7 @@ impl Player {
         if std::mem::take(&mut self.ended) {
             self.seek(self.start_or_zero());
         }
+        self.clock = None;
         self.core.play();
     }
 
@@ -230,6 +263,7 @@ impl Player {
     /// Pauses; the current frame stays.
     pub fn pause(&mut self) {
         self.pending_play = false;
+        self.clock = None;
         self.core.pause();
     }
 
@@ -249,6 +283,8 @@ impl Player {
             return;
         }
         self.ended = false;
+        self.held = None;
+        self.clock = None;
         self.core.seek(position);
         self.shown = Some(position);
     }
@@ -261,6 +297,7 @@ impl Player {
         if !SPEED_RANGE.contains(&speed) {
             return Err(PlayerError::InvalidSpeed(speed));
         }
+        self.clock = None;
         self.core.set_speed(speed);
         Ok(())
     }
