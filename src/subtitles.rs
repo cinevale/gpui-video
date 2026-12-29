@@ -553,6 +553,26 @@ fn us(d: Duration) -> i64 {
     i64::try_from(d.as_micros()).unwrap_or(i64::MAX)
 }
 
+/// Where lumina's position 0 is in the source, in ms: the earliest audio or video start (`ContainerInfo::origin`).
+pub(crate) fn origin_ms(input: &ffmpeg::format::context::Input) -> i64 {
+    input
+        .streams()
+        .filter(|s| {
+            matches!(
+                s.parameters().medium(),
+                ffmpeg::media::Type::Video | ffmpeg::media::Type::Audio
+            )
+        })
+        .filter_map(|s| {
+            ms(
+                Some(s.start_time()).filter(|&t| t != ffmpeg::ffi::AV_NOPTS_VALUE),
+                s.time_base(),
+            )
+        })
+        .min()
+        .unwrap_or(0)
+}
+
 /// Milliseconds of `ticks` in `base`, or `None` if unset.
 fn ms(ticks: Option<i64>, base: ffmpeg::Rational) -> Option<i64> {
     let ticks = i128::from(ticks?);
@@ -595,22 +615,7 @@ fn read(
         .map_err(|e| format!("no decoder: {e}"))?;
     // lumina puts the earliest audio or video start at 0 (ContainerInfo::origin): so do we, for embedded tracks.
     let origin_ms = if stream.is_some() {
-        input
-            .streams()
-            .filter(|s| {
-                matches!(
-                    s.parameters().medium(),
-                    ffmpeg::media::Type::Video | ffmpeg::media::Type::Audio
-                )
-            })
-            .filter_map(|s| {
-                ms(
-                    Some(s.start_time()).filter(|&t| t != ffmpeg::ffi::AV_NOPTS_VALUE),
-                    s.time_base(),
-                )
-            })
-            .min()
-            .unwrap_or(0)
+        origin_ms(&input)
     } else {
         0
     };

@@ -19,6 +19,7 @@ use lumina_video_core::video::{VideoFrame as LuminaFrame, VideoState};
 pub use lumina_video_core::media_info::AudioTrack;
 
 use crate::convert::{Colour, ConvertError, VideoFrame};
+use crate::record::{RecordError, Recorder};
 use crate::subtitles::{SubtitleError, SubtitleImage, SubtitleTrack, Subtitles};
 
 /// Lowest and highest playback speed lumina accepts.
@@ -57,6 +58,9 @@ pub enum PlayerError {
     /// A subtitle track or file couldn't be used.
     #[error(transparent)]
     Subtitle(#[from] SubtitleError),
+    /// A recording couldn't start or finish.
+    #[error(transparent)]
+    Record(#[from] RecordError),
     /// A frame couldn't be handed to the renderer.
     #[error(transparent)]
     Frame(#[from] ConvertError),
@@ -83,7 +87,8 @@ pub enum State {
 ///
 /// Threads: lumina's init, decode and audio threads belong to `core`, whose `Drop` stops and joins them; the
 /// probe thread belongs to `probe` and is cancelled and joined in our `Drop`; the subtitle reader belongs to
-/// `subtitles` (stopped and joined when it's dropped).
+/// `subtitles` (stopped and joined when it's dropped), a recording's writer to `recording` (finished and joined
+/// when it stops or is dropped).
 pub struct Player {
     core: CorePlayer,
     // The URL lumina plays, for our own second opens (subtitles).
@@ -94,6 +99,7 @@ pub struct Player {
     probe_cancel: Arc<AtomicBool>,
     colour: Option<Colour>,
     subtitles: Subtitles,
+    recording: Option<Recorder>,
     start: Option<Duration>,
     end: Option<Duration>,
     // Asked before lumina had a decoder to act on; applied once it has one.
@@ -156,6 +162,7 @@ impl Player {
             probe_cancel,
             colour: None,
             subtitles: Subtitles::new(),
+            recording: None,
             start: start.filter(|s| !s.is_zero()),
             end,
             pending_play: false,
@@ -175,6 +182,9 @@ impl Player {
     /// # Errors
     /// [`PlayerError::Frame`] when the decoder hands out a frame this crate can't describe.
     pub fn poll(&mut self) -> Result<Option<VideoFrame>, PlayerError> {
+        if let Some(recording) = &self.recording {
+            recording.playhead(self.position());
+        }
         if !self.core.is_initialized() {
             if !self.core.check_init_complete() {
                 return Ok(None);
@@ -521,6 +531,35 @@ impl Player {
         }
         let video = self.dimensions().unwrap_or(display);
         self.subtitles.image(self.position(), display, video)
+    }
+
+    /// Starts recording what's playing, from the current position, into `path` (mpv's `stream-record`): the
+    /// source's audio, video and subtitle packets copied as they are, into the container `path`'s extension names
+    /// (`.mkv`, `.webm`, `.mp4`, `.mov`, `.ts`). The file is written as `<path>.part` and only takes its name once
+    /// finished. A recording already running is finished first.
+    ///
+    /// # Errors
+    /// [`PlayerError::Record`] for an extension we don't write, or if the previous recording failed.
+    pub fn start_recording(&mut self, path: &Path) -> Result<(), PlayerError> {
+        self.stop_recording()?;
+        let location = lumina_video_core::ffmpeg_media::input_location(&self.url).into_owned();
+        self.recording = Some(Recorder::start(location, self.position(), path)?);
+        Ok(())
+    }
+
+    /// Stops recording and finishes the file; returns its path, or `None` if nothing was recording. Blocks while
+    /// the file is finished (trailer, sync, rename): short, but call it off the UI thread for a slow disk.
+    ///
+    /// # Errors
+    /// [`PlayerError::Record`] if the recording failed; the partial file was removed.
+    pub fn stop_recording(&mut self) -> Result<Option<PathBuf>, PlayerError> {
+        Ok(self.recording.take().map(Recorder::stop).transpose()?)
+    }
+
+    /// Recording now.
+    #[must_use]
+    pub fn recording(&self) -> bool {
+        self.recording.is_some()
     }
 }
 
