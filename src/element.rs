@@ -194,6 +194,10 @@ fn shown_at(target: Option<Instant>, now: Instant) -> Instant {
 impl Render for VideoView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut replaced = None;
+        #[cfg(feature = "hwdec")]
+        if needs_cpu_frames(self.player.decoding(), window.gpu_specs().as_ref()) {
+            self.player.use_cpu_frames();
+        }
         let shown_at = shown_at(window.next_frame_target(), Instant::now());
         match self.player.poll_at(shown_at) {
             Ok(Some(frame)) => {
@@ -291,6 +295,14 @@ pub fn decoding_for(window: &Window) -> crate::Decoding {
     #[cfg(not(target_os = "linux"))]
     let vendor = || None;
     choose(window.gpu_specs().as_ref(), vendor)
+}
+
+/// Whether a zero-copy player must switch to CPU frames: the renderer no longer imports dmabufs (it refused one,
+/// or recovered onto another GPU), and hardware decoders attach no CPU copy, so the picture would stay black.
+#[cfg(feature = "hwdec")]
+fn needs_cpu_frames(decoding: crate::Decoding, specs: Option<&gpui::GpuSpecs>) -> bool {
+    decoding == crate::Decoding::HardwareZeroCopy
+        && !specs.is_some_and(|specs| specs.supports_dmabuf_video)
 }
 
 /// [`decoding_for`]'s choice from the renderer's specs and the decoder's PCI vendor (asked only when it matters).
@@ -438,6 +450,24 @@ mod tests {
         // Text is rendered at the shown size (here at scale 2): it lands where it was drawn, unscaled.
         let placed = place(shown, &image(100, 1300, 800, 80, (1920, 1440)));
         assert!(close(placed, rect(210.0, 650.0, 400.0, 40.0)), "{placed:?}");
+    }
+
+    #[cfg(feature = "hwdec")]
+    #[test]
+    fn zero_copy_switches_to_cpu_frames_when_the_renderer_stops_importing() {
+        use crate::Decoding::{Hardware, HardwareZeroCopy, Software};
+        let specs = |dmabuf: bool| gpui::GpuSpecs {
+            is_software_emulated: false,
+            device_name: "Intel(R) UHD Graphics (TGL GT1)".into(),
+            driver_name: String::new(),
+            driver_info: String::new(),
+            supports_dmabuf_video: dmabuf,
+        };
+        assert!(!needs_cpu_frames(HardwareZeroCopy, Some(&specs(true))));
+        assert!(needs_cpu_frames(HardwareZeroCopy, Some(&specs(false))));
+        assert!(needs_cpu_frames(HardwareZeroCopy, None));
+        assert!(!needs_cpu_frames(Hardware, Some(&specs(false))));
+        assert!(!needs_cpu_frames(Software, None));
     }
 
     #[cfg(feature = "hwdec")]
