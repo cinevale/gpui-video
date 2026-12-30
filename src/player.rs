@@ -235,6 +235,15 @@ impl Player {
         }
         self.finish_probe();
         self.core.sync_metadata_from_decode_thread();
+        // Paused, the frame shown stays (until a seek's frame arrives). lumina's scheduler keeps handing out frames
+        // while paused (FrameScheduler::get_next_frame never checks playback_requested, frame_queue.rs:2488), on
+        // the audio clock, or before that clock starts on a 2 s lookahead (frame_queue.rs:2684-2687).
+        if matches!(self.core.state(), VideoState::Paused { .. })
+            && self.shown.is_some()
+            && self.seek_target.is_none()
+        {
+            return Ok(None);
+        }
         let frame = loop {
             let Some(frame) = self.held.take().or_else(|| self.core.poll_new_frame()) else {
                 if self.core.is_eos() && self.core.is_queue_empty() {
