@@ -124,6 +124,9 @@ fn main() {
                         if let Some(renderer) = renderer.as_mut() {
                             draw_frame(renderer, surface, frame.width, frame.height);
                         }
+                        // Drawing is Linux-only here (the headless wgpu renderer); elsewhere only conversion is timed.
+                        #[cfg(not(target_os = "linux"))]
+                        drop(surface);
                     })
                 } else {
                     frame.to_bgra().map(drop)

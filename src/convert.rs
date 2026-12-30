@@ -232,7 +232,7 @@ impl VideoFrame {
         cpu.map(|c| c.planes.as_slice())
     }
 
-    /// The IOSurface to draw with no copy (macOS hardware decoding).
+    /// The `IOSurface` to draw with no copy (macOS hardware decoding).
     #[cfg(target_os = "macos")]
     #[must_use]
     pub fn io_surface(&self) -> Option<&lumina_video_core::video::MacOSGpuSurface> {
