@@ -146,6 +146,8 @@ pub struct Player {
     // Our presentation clock for sources without sound (when, at which pts and at which speed it started), and a
     // frame lumina handed out before it was due on it. Restarted by play, pause, seek and speed changes.
     clock: Option<(Instant, Duration, f32)>,
+    // Whether the source has an audio stream, from the probe; `None` until it's known (or if it can't be read).
+    has_sound: Option<bool>,
     held: Option<Arc<LuminaFrame>>,
     // Since when playback has had no frame to show and the decoder isn't at the end: past `STALL`, the player is
     // paused for cache (lumina's Linux decoder never says so, see `state`).
@@ -295,6 +297,7 @@ impl Player {
             shown: None,
             ended: false,
             clock: None,
+            has_sound: None,
             starved: None,
             held: None,
             seek_target: None,
@@ -422,7 +425,9 @@ impl Player {
             self.clock = Some((now, frame.pts, speed));
             return true;
         };
-        if self.core.audio_handle().is_available() || self.state() != State::Playing {
+        if follows_audio_clock(self.has_sound, self.core.audio_handle().is_available())
+            || self.state() != State::Playing
+        {
             return true;
         }
         now >= started + frame.pts.saturating_sub(from).div_f32(speed)
@@ -459,6 +464,7 @@ impl Player {
             .take()
             .and_then(|probe| probe.join().ok())
             .unwrap_or_default();
+        self.has_sound = probe.has_sound;
         self.colour = Some(probe.colour.map_or(Colour::guess(height), |info| {
             Colour::from_lumina(&info, height)
         }));
@@ -831,12 +837,22 @@ fn source_url(source: &Source) -> Result<String, PlayerError> {
 #[derive(Default)]
 struct Probe {
     colour: Option<ColourInfo>,
+    /// Whether the container has an audio stream; `None` when it couldn't be read.
+    has_sound: Option<bool>,
     subtitles: Vec<(SubtitleTrack, usize)>,
     beside: Vec<PathBuf>,
 }
 
 /// The video stream's colour tags and the subtitle tracks, read from the container without starting a decoder,
 /// and the subtitle files beside a local `file`.
+/// Whether lumina's audio clock times frames rather than ours. lumina marks its audio handle available as soon as it
+/// starts the audio thread (`frame_queue.rs:855`), before it knows whether there's any sound, and clears it only once
+/// opening finds none: under load that took hundreds of ms, and a silent source's frames all came out untimed. A
+/// source the probe found silent is timed by our clock; an unknown one trusts the handle as before.
+fn follows_audio_clock(has_sound: Option<bool>, audio_available: bool) -> bool {
+    has_sound != Some(false) && audio_available
+}
+
 fn probe(url: &str, file: Option<&Path>, cancel: Arc<AtomicBool>) -> Probe {
     let beside = file.map_or_else(Vec::new, crate::subtitles::beside);
     let Some(demuxer) =
@@ -852,6 +868,7 @@ fn probe(url: &str, file: Option<&Path>, cancel: Arc<AtomicBool>) -> Probe {
         colour: info
             .best(StreamKind::Video)
             .and_then(lumina_video_core::ffmpeg_media::stream_colour),
+        has_sound: Some(info.best(StreamKind::Audio).is_some()),
         subtitles: crate::subtitles::embedded_tracks(info),
         beside,
     }
@@ -860,6 +877,17 @@ fn probe(url: &str, file: Option<&Path>, cancel: Arc<AtomicBool>) -> Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_probed_silent_is_timed_by_our_clock() {
+        // The handle claiming sound early, before lumina finds there's none, mustn't untime a silent source.
+        assert!(!follows_audio_clock(Some(false), true));
+        assert!(follows_audio_clock(Some(true), true));
+        // Unknown (probe not done or failed): trust the handle, as before.
+        assert!(follows_audio_clock(None, true));
+        assert!(!follows_audio_clock(None, false));
+        assert!(!follows_audio_clock(Some(true), false));
+    }
 
     #[test]
     fn sources_become_urls() {
