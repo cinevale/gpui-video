@@ -184,10 +184,17 @@ impl VideoView {
     }
 }
 
+/// When the frame being painted reaches the screen. GPUI keeps the last frame's target between frame callbacks, so a
+/// paint outside one (the first paint, input) can be handed a time already past: that would anchor a silent clip's
+/// clock early and make it race to catch up.
+fn shown_at(target: Option<Instant>, now: Instant) -> Instant {
+    target.map_or(now, |target| target.max(now))
+}
+
 impl Render for VideoView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut replaced = None;
-        let shown_at = window.next_frame_target().unwrap_or_else(Instant::now);
+        let shown_at = shown_at(window.next_frame_target(), Instant::now());
         match self.player.poll_at(shown_at) {
             Ok(Some(frame)) => {
                 self.awaiting_frame = false;
@@ -374,6 +381,16 @@ fn shape(ratio: Option<f32>) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_already_past_is_shown_now() {
+        let now = Instant::now();
+        let later = now + std::time::Duration::from_millis(8);
+        assert_eq!(super::shown_at(Some(later), now), later);
+        assert_eq!(super::shown_at(None, now), now);
+        let earlier = now.checked_sub(std::time::Duration::from_secs(5)).unwrap_or(now);
+        assert_eq!(super::shown_at(Some(earlier), now), now);
+    }
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds {
