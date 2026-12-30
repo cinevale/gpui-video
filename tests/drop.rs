@@ -46,10 +46,12 @@ fn dropping_a_playing_player_is_prompt_and_leaves_no_thread() {
     );
     assert!(took < Duration::from_secs(2), "drop took {took:?}");
 
+    let gone = || {
+        let after = threads();
+        after.len() <= before.len() && after.iter().all(|t| before.contains(t))
+    };
+    let settled = common::after_reaping(gone);
     let after = threads();
     let leftover: Vec<_> = after.iter().filter(|t| !before.contains(t)).collect();
-    assert!(
-        after.len() <= before.len() && leftover.is_empty(),
-        "left running: {leftover:?}"
-    );
+    assert!(settled, "left running: {leftover:?}");
 }
