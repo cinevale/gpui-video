@@ -13,7 +13,7 @@ publish = false
 lumina-video-core = { git = "https://github.com/cinevale/lumina-video", rev = "e53531505b4776ce53d4bc3700ec554db1e49d0c" }
 # Our GPUI fork (main after its video-surface and HDR PRs): the element draws frames with `paint_surface`. No default
 # features: the library needs no image decoders or platform.
-gpui = { git = "https://github.com/cinevale/gpui", rev = "43594f83bae65e72fb34bf693873cd5bedf49486", default-features = false }
+gpui = { git = "https://github.com/cinevale/gpui", rev = "e6b0adc917b1730a350711fc4a35ec07db8f22f7", default-features = false }
 thiserror = "2"
 # Feature `hwdec`: hwmedia's VA-API backend for zero copy (see the feature). cinevale/hwmedia (our fork of v0l/hwmedia) at the rev lumina pins,
 # MIT/Apache-2.0, pure Rust (loads libva at run time); already built through lumina's hwmedia feature.
@@ -52,11 +52,11 @@ pkg-config = "0.3"
 
 [dev-dependencies]
 # Opens a real window for examples/play.rs: the platform backend (X11 and Wayland on Linux).
-gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "43594f83bae65e72fb34bf693873cd5bedf49486", default-features = false, features = ["x11", "wayland"] }
+gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "e6b0adc917b1730a350711fc4a35ec07db8f22f7", default-features = false, features = ["x11", "wayland"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The wgpu renderer GPUI uses on Linux, drawing offscreen: tests check it shows real frames in the right colours.
-gpui_renderer_wgpu = { git = "https://github.com/cinevale/gpui", rev = "43594f83bae65e72fb34bf693873cd5bedf49486", features = ["headless-renderer"] }
+gpui_renderer_wgpu = { git = "https://github.com/cinevale/gpui", rev = "e6b0adc917b1730a350711fc4a35ec07db8f22f7", features = ["headless-renderer"] }
 
 # The AGENTS.md section 4 lint floor; allow a lint only per item, with a reason.
 [lints.rust]
