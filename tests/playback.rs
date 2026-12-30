@@ -436,3 +436,25 @@ fn broken_files_fail_without_hanging() {
     }
     std::fs::remove_dir_all(&dir).expect("clean up");
 }
+
+/// Regression (lumina's decode loop): a seek made after the decoder had reached the end of the stream, while its
+/// last frames were still showing, decoded nothing, and the player stayed in Buffering for good (found by the
+/// integration soak: a 4K player stuck after seeking from 9.9 s).
+#[test]
+fn a_seek_after_the_decoder_reached_the_end_plays_again() {
+    let Some(path) = media(HEVC) else { return };
+    let mut player = Player::open(&Source::Path(path), Some(Duration::from_secs(9)), None)
+        .expect("valid source");
+    player.play();
+    // The clip's last frame is at 9.967 s: by 9.9 s the decoder has read the whole file.
+    poll_until(&mut player, OPEN, "9.9 s", |p, _| {
+        p.position() >= Duration::from_millis(9_900)
+    });
+    assert_ne!(player.state(), State::Ended);
+    player.seek(Duration::from_secs(5));
+    let frames = poll_until(&mut player, OPEN, "a frame after the seek", |_, frames| {
+        !frames.is_empty()
+    });
+    assert_eq!(frames[0].pts, Duration::from_secs(5));
+    assert_eq!(player.state(), State::Playing);
+}
