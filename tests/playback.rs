@@ -4,7 +4,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{H264, HEVC, MKV, media, open_muted, poll_until};
+use common::{H264, HEVC, MKV, ffprobe_cues, media, open_muted, poll_until};
 use gpui_video::convert::{Colour, Matrix, Range};
 use gpui_video::{Player, Source, State};
 
@@ -143,6 +143,73 @@ fn a_silent_clip_plays_in_real_time() {
             "stretch {stretch}: {media:?} of media in {wall:?} of wall time"
         );
         player.pause();
+    }
+}
+
+/// `poll_at` picks the frame due when the repaint reaches the screen, not when it runs: with the display time held
+/// 200 ms after the first frame's, the player stops at the frame ffprobe lists at or before then, however long the
+/// polling goes on. A silent clip, so our clock (not lumina's audio clock) decides.
+#[test]
+fn poll_at_picks_the_frame_due_at_the_display_time() {
+    let Some(path) = media(HEVC) else { return };
+    let Some(cues) = ffprobe_cues(&path, "v:0") else {
+        return;
+    };
+    let mut player = Player::open(&Source::Path(path), None, None).expect("valid source");
+    player.play();
+    let start = Instant::now();
+    let first = poll_at_until(&mut player, start, |_| true);
+    let shown_at = start + Duration::from_millis(200);
+    let media_then = first.as_secs_f64() + 0.2;
+    // ffprobe prints microseconds: a frame exactly due counts as due.
+    let due = cues
+        .iter()
+        .map(|&(pts, _)| pts)
+        .filter(|&pts| pts <= media_then + 1e-6)
+        .fold(f64::MIN, f64::max);
+    let reached = |pts: Duration| (pts.as_secs_f64() - due).abs() < 1e-3;
+    let shown = poll_at_until(&mut player, shown_at, |pts| {
+        assert!(
+            pts.as_secs_f64() <= due + 1e-3,
+            "{pts:?} shown for {media_then:.3} s, where {due:.3} s is due"
+        );
+        reached(pts)
+    });
+    assert!(reached(shown));
+    // Wall time passes the display time; the frames due by then must not come out for it.
+    let mut frames = Vec::new();
+    while Instant::now() < shown_at + Duration::from_millis(300) {
+        frames.extend(player.poll_at(shown_at).expect("frames convert"));
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let late: Vec<_> = frames.iter().map(|f| f.pts).collect();
+    assert!(
+        late.is_empty(),
+        "frames not due at the display time: {late:?}"
+    );
+}
+
+/// Polls with display time `at` until a frame satisfies `done` (every frame passes through it), failing after
+/// `OPEN`. Returns that frame's pts.
+fn poll_at_until(
+    player: &mut Player,
+    at: Instant,
+    mut done: impl FnMut(Duration) -> bool,
+) -> Duration {
+    let deadline = Instant::now() + OPEN;
+    loop {
+        if let Some(frame) = player.poll_at(at).expect("frames convert")
+            && done(frame.pts)
+        {
+            return frame.pts;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for a frame; state {:?}",
+            player.state()
+        );
+        // The interval a 250 Hz display would repaint at; the wait itself is on frames, bounded by the deadline.
+        std::thread::sleep(Duration::from_millis(4));
     }
 }
 
