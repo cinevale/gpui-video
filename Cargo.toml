@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 # Our lumina-video fork, pinned by exact rev (AGENTS.md section 3); changes land there, nothing goes upstream. lumina
 # decodes, plays audio and paces frames; default features (ffmpeg, device-audio) are the ones the player needs.
-lumina-video-core = { git = "https://github.com/cinevale/lumina-video", rev = "884d3123b45bb5173a9cc4ced1c19b1abd40b0ae" }
+lumina-video-core = { git = "https://github.com/cinevale/lumina-video", rev = "a215cf9924d42524a97ae69627d62ee8b6444392" }
 # Our GPUI fork (main after its video-surface and HDR PRs): the element draws frames with `paint_surface`. No default
 # features: the library needs no image decoders or platform.
 gpui = { git = "https://github.com/cinevale/gpui", rev = "e6b0adc917b1730a350711fc4a35ec07db8f22f7", default-features = false }
@@ -53,6 +53,14 @@ pkg-config = "0.3"
 [dev-dependencies]
 # Opens a real window for examples/play.rs: the platform backend (X11 and Wayland on Linux).
 gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "e6b0adc917b1730a350711fc4a35ec07db8f22f7", default-features = false, features = ["x11", "wayland"] }
+
+# Reads VideoToolbox's CVPixelBuffer planes in tests/hwdec.rs (macOS zero copy). Already built into every macOS
+# gpui-video build, through gpui and lumina, at this version; MIT/Apache-2.0/Zlib.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The Metal renderer GPUI uses on macOS, drawing offscreen: tests/macos_zero_copy.rs checks VideoToolbox frames show in
+# the right colours. runtime_shaders compiles its shaders at run time, so the tests don't need Xcode's Metal compiler.
+gpui_renderer_metal = { git = "https://github.com/cinevale/gpui", rev = "e6b0adc917b1730a350711fc4a35ec07db8f22f7", features = ["headless-renderer", "runtime_shaders"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The wgpu renderer GPUI uses on Linux, drawing offscreen: tests check it shows real frames in the right colours.

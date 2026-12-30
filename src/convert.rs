@@ -261,6 +261,15 @@ impl VideoFrame {
                 color: self.colour.video_color(),
             });
         }
+        // VideoToolbox's own CVPixelBuffer (NV12 or P010), drawn by GPUI's Metal renderer without a copy. The colour
+        // is the probe's, as for every other frame, so hardware and software frames of a file look the same.
+        #[cfg(target_os = "macos")]
+        if let Some(buffer) = self.io_surface().and_then(|surface| surface.pixel_buffer()) {
+            return Ok(VideoSurface {
+                image: VideoImage::PixelBuffer(buffer.clone()),
+                color: self.colour.video_color(),
+            });
+        }
         let planes = self.planes().ok_or(ConvertError::NoCpuPixels)?;
         Ok(VideoSurface {
             image: VideoImage::Cpu(cpu_planes(self.format, self.width, self.height, planes)?),
