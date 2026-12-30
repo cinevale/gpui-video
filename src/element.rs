@@ -184,7 +184,8 @@ impl VideoView {
 impl Render for VideoView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut replaced = None;
-        match self.player.poll() {
+        let shown_at = window.next_frame_target().unwrap_or_else(Instant::now);
+        match self.player.poll_at(shown_at) {
             Ok(Some(frame)) => {
                 self.awaiting_frame = false;
                 self.error = self.show(&frame, &mut replaced).err();

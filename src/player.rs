@@ -207,11 +207,22 @@ impl Player {
     }
 
     /// Advances the player and returns the frame to show now, if it changed since the last call.
-    /// Call on every repaint while the player is shown.
+    /// Call on every repaint while the player is shown; [`Player::poll_at`] when the repaint reaches the screen
+    /// later.
     ///
     /// # Errors
     /// [`PlayerError::Frame`] when the decoder hands out a frame this crate can't describe.
     pub fn poll(&mut self) -> Result<Option<VideoFrame>, PlayerError> {
+        self.poll_at(Instant::now())
+    }
+
+    /// Like [`Player::poll`], for a repaint that reaches the screen at `shown_at` (GPUI's
+    /// `Window::next_frame_target`): picks the frame due then rather than now. Sources with sound follow lumina's
+    /// audio clock, which only knows now.
+    ///
+    /// # Errors
+    /// [`PlayerError::Frame`] when the decoder hands out a frame this crate can't describe.
+    pub fn poll_at(&mut self, shown_at: Instant) -> Result<Option<VideoFrame>, PlayerError> {
         if let Some(recording) = &self.recording {
             recording.playhead(self.position());
         }
@@ -268,7 +279,7 @@ impl Player {
             self.seek_target = None;
             break frame;
         };
-        if !self.due(&frame) {
+        if !self.due(&frame, shown_at) {
             self.held = Some(frame);
             return Ok(None);
         }
@@ -291,13 +302,12 @@ impl Player {
         self.last_frame.clone()
     }
 
-    /// Whether `frame` is due now. With sound, lumina's audio clock decides. Without it, lumina's scheduler runs
+    /// Whether `frame` is due at `now` (when the repaint reaches the screen). With sound, lumina's audio clock decides. Without it, lumina's scheduler runs
     /// on the wall clock but takes frames up to 2.09 s ahead of it (`LIVE_BASE_AHEAD_TOLERANCE` +
     /// `LIVE_ACCEPT_JITTER_TOLERANCE`, `frame_queue.rs:1492,1500,2686`), and its paced decoder releases each frame
     /// 300 ms early (`PACING_LEAD`, `media_decoder.rs:333,349`), re-anchored on every play and seek
     /// (`media_decoder.rs:933-947`): a silent clip jumped ~330 ms ahead each time. So we time those frames.
-    fn due(&mut self, frame: &LuminaFrame) -> bool {
-        let now = Instant::now();
+    fn due(&mut self, frame: &LuminaFrame, now: Instant) -> bool {
         let speed = self.core.speed();
         let Some((started, from, _)) = self
             .clock
