@@ -49,7 +49,8 @@ pub(crate) fn image(
     let owner: Arc<dyn Any + Send + Sync> = frame.clone();
     // SAFETY: the fds are `surface`'s, which `owner` (lumina's frame) keeps open for as long as GPUI holds the image;
     // lumina's one dmabuf producer, hwmedia's VA-API decoder, exports a surface only after vaSyncSurface
-    // (hwmedia c5a68d5 src/vaapi/decoder.rs:831, hevc_decoder.rs:711), so the decoder has finished writing it.
+    // (hwmedia d65b54e, the rev pinned in Cargo.toml: src/vaapi/decoder.rs:831 for H.264, hevc_decoder.rs:725,
+    // vp9_decoder.rs:263), so the decoder has finished writing it.
     let image = unsafe {
         DmaBufImage::new(
             format,
