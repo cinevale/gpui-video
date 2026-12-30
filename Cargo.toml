@@ -54,6 +54,14 @@ pkg-config = "0.3"
 # Opens a real window for examples/play.rs: the platform backend (X11 and Wayland on Linux).
 gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "e6b0adc917b1730a350711fc4a35ec07db8f22f7", default-features = false, features = ["x11", "wayland"] }
 
+# Reads VideoToolbox's CVPixelBuffer planes in tests/hwdec.rs (macOS zero copy). Already built into every macOS
+# gpui-video build, through gpui and lumina, at this version; MIT/Apache-2.0/Zlib.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The Metal renderer GPUI uses on macOS, drawing offscreen: tests/macos_zero_copy.rs checks VideoToolbox frames show in
+# the right colours. runtime_shaders compiles its shaders at run time, so the tests don't need Xcode's Metal compiler.
+gpui_renderer_metal = { git = "https://github.com/cinevale/gpui", rev = "e6b0adc917b1730a350711fc4a35ec07db8f22f7", features = ["headless-renderer", "runtime_shaders"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The wgpu renderer GPUI uses on Linux, drawing offscreen: tests check it shows real frames in the right colours.
 gpui_renderer_wgpu = { git = "https://github.com/cinevale/gpui", rev = "e6b0adc917b1730a350711fc4a35ec07db8f22f7", features = ["headless-renderer"] }

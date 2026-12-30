@@ -1,5 +1,6 @@
 //! Hardware decoding (feature `hwdec`): lumina picks the GPU's decoder, and its frames come in full, on the
-//! container's timestamps. Ignored by default: they need a hardware decoder (and the reference media); run them with
+//! container's timestamps. On Linux they reach the renderer as CPU planes; on macOS as `VideoToolbox`'s own
+//! `CVPixelBuffer`, with no copy. Ignored by default: they need a hardware decoder (and the reference media); run them with
 //! `cargo test --features hwdec --test hwdec -- --ignored`.
 
 #![cfg(feature = "hwdec")]
@@ -94,7 +95,7 @@ fn hardware(name: &str, format: PixelFormat, cpu: CpuFormat) -> Vec<VideoFrame> 
         panic!("{name}: decoded in software ({path:?})");
     };
     assert!(
-        ["vaapi", "nvdec", "nvidia"]
+        ["vaapi", "nvdec", "nvidia", "apple"]
             .iter()
             .any(|b| backend.ends_with(b)),
         "{name}: backend {backend}"
@@ -105,21 +106,92 @@ fn hardware(name: &str, format: PixelFormat, cpu: CpuFormat) -> Vec<VideoFrame> 
         frames[0].format
     );
     assert_every_frame(name, &frames, &container);
-    assert_eq!(cpu_format(&frames[0]), cpu);
+    for frame in &frames {
+        assert_eq!(image_format(name, frame), cpu);
+    }
     frames
 }
 
-/// The format of the CPU planes `frame` becomes for the renderer.
+/// The sample layout of what `frame` becomes for the renderer: CPU planes on Linux, and on macOS the decoder's own
+/// `CVPixelBuffer` (asserted: no copy).
+fn image_format(name: &str, frame: &VideoFrame) -> CpuFormat {
+    let surface = frame.to_surface().expect("a drawable frame");
+    match &surface.image {
+        VideoImage::Cpu(planes) if cfg!(not(target_os = "macos")) => planes.format(),
+        VideoImage::Cpu(_) => panic!("{name}: a macOS hardware frame was copied to CPU planes"),
+        #[cfg(target_os = "macos")]
+        VideoImage::PixelBuffer(buffer) => {
+            let decoder = frame
+                .io_surface()
+                .and_then(|surface| surface.pixel_buffer())
+                .expect("the decoder's CVPixelBuffer");
+            assert!(
+                std::ptr::from_ref(&**buffer) == std::ptr::from_ref(&**decoder),
+                "{name}: not the decoder's own buffer"
+            );
+            match objc2_core_video::CVPixelBufferGetPixelFormatType(buffer) {
+                objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => {
+                    CpuFormat::Nv12
+                }
+                objc2_core_video::kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange => {
+                    CpuFormat::P010
+                }
+                other => panic!("{name}: CVPixelBuffer format {other:#x}"),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        VideoImage::DmaBuf(_) => panic!("{name}: Decoding::Hardware gives CPU frames on Linux"),
+    }
+}
+
+/// The frame's Y then `CbCr` samples as tightly packed bytes, from CPU planes or (macOS) the `CVPixelBuffer`'s planes.
+fn sample_bytes(frame: &VideoFrame) -> Vec<u8> {
+    let surface = frame.to_surface().expect("a drawable frame");
+    match &surface.image {
+        VideoImage::Cpu(planes) => [&planes.y()[..], &planes.cb_cr()[..]].concat(),
+        #[cfg(target_os = "macos")]
+        VideoImage::PixelBuffer(buffer) => pixel_buffer_bytes(buffer),
+        #[cfg(target_os = "linux")]
+        VideoImage::DmaBuf(_) => panic!("Decoding::Hardware gives CPU frames on Linux"),
+    }
+}
+
+/// Reads both planes of a bi-planar `CVPixelBuffer` (16-bit samples), without the row padding.
+#[cfg(target_os = "macos")]
 #[allow(
-    irrefutable_let_patterns,
-    reason = "VideoImage's other variants exist on other platforms"
+    unsafe_code,
+    reason = "reading a locked CVPixelBuffer's planes; the block says why it holds"
 )]
-fn cpu_format(frame: &VideoFrame) -> CpuFormat {
-    let surface = frame.to_surface().expect("a CPU frame");
-    let VideoImage::Cpu(planes) = &surface.image else {
-        panic!("CPU frames become CPU planes")
+fn pixel_buffer_bytes(buffer: &objc2_core_video::CVPixelBuffer) -> Vec<u8> {
+    use objc2_core_video::{
+        CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+        CVPixelBufferGetHeightOfPlane, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress,
+        CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVReturnSuccess,
     };
-    planes.format()
+    // SAFETY: the buffer is locked read-only for the reads below and unlocked after; each plane holds `height` rows of
+    // `stride` bytes, of which the first `width` samples of 2 bytes (Y) or 2 samples of 2 bytes (CbCr) are the picture.
+    unsafe {
+        assert_eq!(
+            CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly),
+            kCVReturnSuccess
+        );
+        let mut bytes = Vec::new();
+        for (plane, bytes_per_pixel) in [(0, 2), (1, 4)] {
+            let base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane).cast::<u8>();
+            assert!(!base.is_null(), "plane {plane} has no address");
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+            let row_len = CVPixelBufferGetWidthOfPlane(buffer, plane) * bytes_per_pixel;
+            for row in 0..CVPixelBufferGetHeightOfPlane(buffer, plane) {
+                bytes
+                    .extend_from_slice(std::slice::from_raw_parts(base.add(row * stride), row_len));
+            }
+        }
+        assert_eq!(
+            CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly),
+            kCVReturnSuccess
+        );
+        bytes
+    }
 }
 
 #[test]
@@ -163,15 +235,7 @@ fn ten_bit_hevc_decodes_in_hardware_as_p010() {
         "first frame at {:?}",
         frames[0].pts
     );
-    let surface = frames[0].to_surface().expect("a CPU frame");
-    #[allow(
-        irrefutable_let_patterns,
-        reason = "VideoImage's other variants exist on other platforms"
-    )]
-    let VideoImage::Cpu(planes) = &surface.image else {
-        panic!("CPU frames become CPU planes")
-    };
-    let ours = [&planes.y()[..], &planes.cb_cr()[..]].concat();
+    let ours = sample_bytes(&frames[0]);
     assert_eq!(ours.len(), theirs.len(), "P010 sizes");
     let differing = ours
         .as_chunks::<2>()
