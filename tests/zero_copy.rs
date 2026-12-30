@@ -328,3 +328,104 @@ fn two_minutes_of_4k_zero_copy_hold_no_fds_or_gpu_memory() {
         "GPU memory grew: {samples:?}"
     );
 }
+
+/// This process's resident memory (KiB), from `/proc/self/statm` (4 KiB pages).
+fn rss_kib() -> u64 {
+    let statm = std::fs::read_to_string("/proc/self/statm").expect("procfs");
+    let pages: u64 = statm
+        .split_whitespace()
+        .nth(1)
+        .and_then(|n| n.parse().ok())
+        .expect("resident pages");
+    pages * 4
+}
+
+/// Ten minutes of mixed playback, every frame drawn: 4K HEVC 8-bit and 4K HEVC 10-bit PQ with zero copy, and the
+/// 1080p H.264 clip with zero copy and its sound playing; each seeks every few seconds and loops at its end. Open fds,
+/// RSS and GPU memory, sampled every 30 s after a minute's warm-up, don't grow from the first half to the second.
+#[test]
+#[ignore = "needs VA-API with HEVC Main 10, a Vulkan GPU that imports its dmabufs, and a sound device; takes 10 minutes"]
+fn ten_minutes_of_mixed_playback_hold_no_fds_or_memory() {
+    let mut renderer = gpui_renderer_wgpu::WgpuHeadlessRenderer::new().expect("a GPU");
+    // (clip, seek period, player, frames drawn)
+    let mut players: Vec<(&str, Duration, Player, u64)> = [
+        (UHD_HEVC, Duration::from_secs(7)),
+        (PQ, Duration::from_secs(9)),
+        (H264, Duration::from_secs(11)),
+    ]
+    .into_iter()
+    .map(|(name, every)| {
+        let path = media(name).expect("the reference media (scripts/fetch-media.sh)");
+        let mut player =
+            Player::open_with(&Source::Path(path), None, None, Decoding::HardwareZeroCopy)
+                .expect("valid source");
+        player.set_muted(name != H264);
+        player.play();
+        (name, every, player, 0)
+    })
+    .collect();
+    let started = Instant::now();
+    let mut samples = Vec::new();
+    let (mut next_sample, mut seeks) = (Duration::from_secs(60), 0u32);
+    let mut next_seek: Vec<Duration> = players.iter().map(|p| p.1).collect();
+    while started.elapsed() < Duration::from_secs(600) {
+        let mut idle = true;
+        for (i, (name, every, player, frames)) in players.iter_mut().enumerate() {
+            if player.state() == gpui_video::State::Ended {
+                player.seek(Duration::ZERO);
+                player.play();
+            }
+            if started.elapsed() >= next_seek[i] {
+                // Somewhere in the first 8 s of each clip (the shortest is 10 s), a different place each time.
+                seeks += 1;
+                player.seek(Duration::from_millis(u64::from(seeks * 1_234 % 8_000)));
+                next_seek[i] += *every;
+            }
+            if let Some(frame) = player.poll().expect("frames convert") {
+                idle = false;
+                assert!(frame.dmabuf().is_some(), "{name}: not a dmabuf frame");
+                let (scene, size) = scene(
+                    frame.to_surface().expect("converts"),
+                    frame.width,
+                    frame.height,
+                );
+                renderer.render_scene(&scene, size).expect("draws");
+                *frames += 1;
+            }
+        }
+        if started.elapsed() >= next_sample {
+            samples.push((fds(), rss_kib(), gpu_kib()));
+            next_sample += Duration::from_secs(30);
+        }
+        if idle {
+            // A 250 Hz display's repaint interval.
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+    let drawn: Vec<_> = players.iter().map(|p| (p.0, p.3)).collect();
+    eprintln!(
+        "drawn {drawn:?}, {seeks} seeks; (fds, RSS KiB, GPU KiB) every 30 s from 60 s: {samples:?}"
+    );
+    for (name, frames) in &drawn {
+        // 10 minutes at 30 fps is 18,000; seeks and loops restart the clock, so ask for half.
+        assert!(
+            *frames > 9_000,
+            "{name}: {frames} frames drawn in 10 minutes"
+        );
+    }
+    let (first, second) = samples.split_at(samples.len() / 2);
+    let most = |half: &[(usize, u64, u64)]| {
+        half.iter().fold((0, 0, 0), |(f, r, g), &(fds, rss, gpu)| {
+            (f.max(fds), r.max(rss), g.max(gpu))
+        })
+    };
+    let (before, after) = (most(first), most(second));
+    // Slack for frames in flight across three players: 8 fds, two 4K P010 surfaces (48 MiB) of GPU memory, 32 MiB
+    // of RSS (decoder queues refill after a seek). A leak per frame or per seek grows well past these in 5 minutes.
+    assert!(after.0 <= before.0 + 8, "open fds grew: {samples:?}");
+    assert!(after.1 <= before.1 + 32 * 1024, "RSS grew: {samples:?}");
+    assert!(
+        after.2 <= before.2 + 48 * 1024,
+        "GPU memory grew: {samples:?}"
+    );
+}
