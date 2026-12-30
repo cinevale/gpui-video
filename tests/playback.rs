@@ -179,6 +179,69 @@ fn poll_at_picks_the_frame_due_at_the_display_time() {
     );
 }
 
+/// With sound, `poll_at` picks the frame lumina's audio clock reaches at the display time, not now: the frames a
+/// display 15 vsyncs ahead (60 Hz, 250 ms) asks for come out within half that time, up to the frame ffprobe lists
+/// at or before then. Bounds: the poll before the reference frame got nothing, so the clock was before its pts then;
+/// the poll that got it, at or after.
+#[test]
+fn a_clip_with_sound_picks_frames_for_the_display_time() {
+    const LEAD: Duration = Duration::from_micros(15 * 16_667);
+    let path = media(H264);
+    let Some(cues) = ffprobe_cues(&path, "v:0") else {
+        return;
+    };
+    let mut player = Player::open(&Source::Path(path), None, None).expect("valid source");
+    player.set_muted(true);
+    player.play();
+    // The audio clock runs once sound has played a while (lumina holds the first frame up to 500 ms): play 1 s.
+    let first = poll_at_until(&mut player, Instant::now(), |_| true);
+    let (deadline, mut before) = (Instant::now() + OPEN, Instant::now());
+    let (reference, after) = loop {
+        let polled = Instant::now();
+        match player.poll().expect("frames convert") {
+            Some(frame) if frame.pts >= first + Duration::from_secs(1) => {
+                break (frame.pts, polled);
+            }
+            Some(_) => {}
+            None => before = polled,
+        }
+        assert!(
+            polled < deadline,
+            "timed out playing 1 s; state {:?}",
+            player.state()
+        );
+        std::thread::sleep(Duration::from_millis(4));
+    };
+    let shown_at = after + LEAD;
+    // ffprobe prints microseconds: a frame exactly due counts as due.
+    let due_by = |media: f64| {
+        cues.iter()
+            .map(|&(pts, _)| pts)
+            .filter(|&pts| pts <= media + 1e-6)
+            .fold(f64::MIN, f64::max)
+    };
+    let low = due_by(reference.as_secs_f64() + LEAD.as_secs_f64());
+    let high = due_by(reference.as_secs_f64() + (shown_at - before).as_secs_f64());
+    let mut seen = Vec::new();
+    while seen.last().is_none_or(|&pts| pts < low - 1e-3) {
+        assert!(
+            Instant::now() < after + LEAD / 2,
+            "frames for {LEAD:?} ahead didn't come out ahead of time: {seen:?} after {reference:?}, {low:.3} s due"
+        );
+        seen.extend(
+            player
+                .poll_at(shown_at)
+                .expect("frames convert")
+                .map(|f| f.pts.as_secs_f64()),
+        );
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert!(
+        seen.iter().all(|&pts| pts <= high + 1e-3),
+        "frames past the display time ({high:.3} s due at most): {seen:?}"
+    );
+}
+
 /// Polls with display time `at` until a frame satisfies `done` (every frame passes through it), failing after
 /// `OPEN`. Returns that frame's pts.
 fn poll_at_until(

@@ -1,9 +1,9 @@
-//! Torrents played while they download (feature `torrents`): one file of a librqbit torrent, served to lumina over
-//! a loopback HTTP endpoint from librqbit's seekable stream, which fetches the pieces at the read position first.
+//! Torrents played while they download (feature `torrents`): one file of a librqbit torrent, read from librqbit's
+//! seekable stream, which fetches the pieces at the read position first.
 //!
-//! [`ByteSource`] is the other way in: `FFmpeg` reads librqbit's stream itself through custom I/O (lumina's
-//! `ByteSourceDemuxerProvider`, given to `CorePlayer::with_providers`), no socket. The player still uses the
-//! loopback server: its probe, subtitle and recording readers open the source by URL.
+//! lumina's video and audio demuxers read it through [`ByteSource`]: `FFmpeg` custom I/O (lumina's
+//! `ByteSourceDemuxerProvider`, given to `CorePlayer::with_providers`), no socket. The player's probe, subtitle and
+//! recording readers open the source by URL, so a loopback HTTP `Server` serves them the same file.
 
 #![forbid(unsafe_code)]
 

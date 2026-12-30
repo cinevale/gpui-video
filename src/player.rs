@@ -124,6 +124,9 @@ pub struct Player {
     url: String,
     #[cfg(feature = "torrents")]
     server: Option<crate::torrent::Server>,
+    // What lumina's demuxers read a torrent from; dropped first in our `Drop`, ending reads waiting for pieces.
+    #[cfg(feature = "torrents")]
+    bytes: Option<crate::torrent::ByteSource>,
     // Reads the stream's colour tags and subtitle tracks off the UI thread; cancelled by `probe_cancel`, joined in
     // Drop.
     probe: Option<JoinHandle<Probe>>,
@@ -221,6 +224,14 @@ impl Player {
         let playing = self.pending_play || self.state() == State::Playing;
         let (speed, volume, muted) = (self.speed(), self.volume(), self.muted());
         let providers = default_providers().unwrap_or_else(ffmpeg_media::providers);
+        #[cfg(feature = "torrents")]
+        let providers = {
+            let mut providers = providers;
+            if let Some(bytes) = &self.bytes {
+                providers.demuxer = bytes.demuxer();
+            }
+            providers
+        };
         self.core = CorePlayer::with_providers(self.url.clone(), Arc::new(providers));
         self.core.init_decoder();
         // shortcut: the chosen audio track goes back to the default; carry it over if users switch mid-film often.
@@ -250,13 +261,20 @@ impl Player {
         }
         let url = source_url(source)?;
         #[cfg(feature = "torrents")]
-        let (server, url) = match source {
+        let mut providers = providers;
+        #[cfg(feature = "torrents")]
+        let (server, bytes, url) = match source {
             Source::Torrent(file) => {
                 let server = crate::torrent::Server::start(file).map_err(PlayerError::Torrent)?;
+                // lumina's demuxers read the torrent through FFmpeg custom I/O; the server's URL stays for our
+                // own opens (probe, subtitles, recording).
+                let bytes =
+                    crate::torrent::ByteSource::start(file).map_err(PlayerError::Torrent)?;
+                providers.demuxer = bytes.demuxer();
                 let url = server.url().to_owned();
-                (Some(server), url)
+                (Some(server), Some(bytes), url)
             }
-            _ => (None, url),
+            _ => (None, None, url),
         };
         let mut core = CorePlayer::with_providers(url.clone(), Arc::new(providers));
         core.init_decoder();
@@ -283,6 +301,8 @@ impl Player {
             url,
             #[cfg(feature = "torrents")]
             server,
+            #[cfg(feature = "torrents")]
+            bytes,
             probe,
             probe_cancel,
             colour: None,
@@ -316,8 +336,7 @@ impl Player {
     }
 
     /// Like [`Player::poll`], for a repaint that reaches the screen at `shown_at` (GPUI's
-    /// `Window::next_frame_target`): picks the frame due then rather than now. Sources with sound follow lumina's
-    /// audio clock, which only knows now.
+    /// `Window::next_frame_target`): picks the frame due then rather than now.
     ///
     /// # Errors
     /// [`PlayerError::Frame`] when the decoder hands out a frame this crate can't describe.
@@ -355,7 +374,11 @@ impl Player {
             return Ok(None);
         }
         let frame = loop {
-            let Some(frame) = self.held.take().or_else(|| self.core.poll_new_frame()) else {
+            let Some(frame) = self
+                .held
+                .take()
+                .or_else(|| self.core.poll_new_frame_at(shown_at))
+            else {
                 if self.core.is_eos() && self.core.is_queue_empty() {
                     self.ended = true;
                 } else {
@@ -747,7 +770,7 @@ impl Drop for Player {
         // First: readers blocked on a piece that isn't there (lumina's, the probe's) get an error now, so the
         // joins below don't wait out FFmpeg's 15 s read timeout.
         #[cfg(feature = "torrents")]
-        drop(self.server.take());
+        drop((self.bytes.take(), self.server.take()));
         self.probe_cancel.store(true, Ordering::Release);
         if let Some(probe) = self.probe.take() {
             // A probe that panicked has nothing to clean up; its colour is simply not used.
