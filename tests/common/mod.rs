@@ -399,3 +399,17 @@ pub fn draw(surface: gpui::VideoSurface, width: u32, height: u32) -> Option<Vec<
         .expect("the renderer draws the frame");
     Some(image.into_bytes())
 }
+
+/// Whether `gone` holds within a second. Linux wakes a thread's joiner (`CLONE_CHILD_CLEARTID`) before it removes
+/// the thread from `/proc/self/task`, so a thread joined a moment ago can still be listed (0.3-0.5% of joins here):
+/// tests that count threads after a join wait for the kernel, not a fixed time.
+pub fn after_reaping(gone: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while !gone() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    true
+}

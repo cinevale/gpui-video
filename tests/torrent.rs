@@ -327,7 +327,11 @@ fn dropping_the_player_while_it_waits_for_pieces_returns_at_once() {
     drop(player);
     let took = start.elapsed();
     assert!(took < Duration::from_secs(2), "drop took {took:?}");
-    assert_eq!(server_threads(), 0, "the server's threads are joined");
+    assert!(
+        common::after_reaping(|| server_threads() == 0),
+        "the server's threads are joined: {} left",
+        server_threads()
+    );
     eprintln!("dropped mid-wait in {took:?}");
 }
 
