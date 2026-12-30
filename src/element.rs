@@ -388,7 +388,9 @@ mod tests {
         let later = now + std::time::Duration::from_millis(8);
         assert_eq!(super::shown_at(Some(later), now), later);
         assert_eq!(super::shown_at(None, now), now);
-        let earlier = now.checked_sub(std::time::Duration::from_secs(5)).unwrap_or(now);
+        let earlier = now
+            .checked_sub(std::time::Duration::from_secs(5))
+            .unwrap_or(now);
         assert_eq!(super::shown_at(Some(earlier), now), now);
     }
 
