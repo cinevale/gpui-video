@@ -136,6 +136,9 @@ pub struct Player {
     // Asked before lumina had a decoder to act on; applied once it has one.
     pending_play: bool,
     pending_seek: Option<Duration>,
+    // How frames are decoded and handed out, so a zero-copy player can switch to CPU frames.
+    #[cfg(feature = "hwdec")]
+    decoding: Decoding,
     // The last frame handed out (or the seek target until its frame arrives): lumina's own clock reads wrong
     // for files without sound (0.8 s after 6 s of a silent HEVC clip).
     shown: Option<Duration>,
@@ -165,7 +168,14 @@ impl Player {
         start: Option<Duration>,
         end: Option<Duration>,
     ) -> Result<Self, PlayerError> {
-        Self::open_providers(source, start, end, ffmpeg_media::providers())
+        Self::open_providers(
+            source,
+            start,
+            end,
+            ffmpeg_media::providers(),
+            #[cfg(feature = "hwdec")]
+            Decoding::Software,
+        )
     }
 
     /// As [`Player::open`], decoding as `decoding` says. Hardware decoding falls back to software for streams the
@@ -186,7 +196,42 @@ impl Player {
             Decoding::Hardware => default_providers().unwrap_or_else(ffmpeg_media::providers),
             Decoding::HardwareZeroCopy => zero_copy_providers(),
         };
-        Self::open_providers(source, start, end, providers)
+        Self::open_providers(source, start, end, providers, decoding)
+    }
+
+    /// How this player decodes, as opened or after [`Player::use_cpu_frames`].
+    #[cfg(feature = "hwdec")]
+    #[must_use]
+    pub fn decoding(&self) -> Decoding {
+        self.decoding
+    }
+
+    /// Switches a [`Decoding::HardwareZeroCopy`] player to [`Decoding::Hardware`], keeping position, play state,
+    /// speed, volume and mute. For when the renderer stops importing dmabufs: hardware decoders attach no CPU copy,
+    /// so their frames would draw nothing. Reopens lumina's player on the same source; the old one's threads are
+    /// joined here (about 10 ms).
+    #[cfg(feature = "hwdec")]
+    pub fn use_cpu_frames(&mut self) {
+        if self.decoding != Decoding::HardwareZeroCopy {
+            return;
+        }
+        let position = self.position();
+        let playing = self.pending_play || self.state() == State::Playing;
+        let (speed, volume, muted) = (self.speed(), self.volume(), self.muted());
+        let providers = default_providers().unwrap_or_else(ffmpeg_media::providers);
+        self.core = CorePlayer::with_providers(self.url.clone(), Arc::new(providers));
+        self.core.init_decoder();
+        // shortcut: the chosen audio track goes back to the default; carry it over if users switch mid-film often.
+        self.core.set_speed(speed);
+        self.core.set_volume(volume);
+        self.core.set_muted(muted);
+        // Applied once the new player has opened (see `poll_at`), as for a seek or play before opening.
+        self.pending_seek = Some(position);
+        self.pending_play = playing;
+        self.clock = None;
+        self.starved = None;
+        self.held = None;
+        self.decoding = Decoding::Hardware;
     }
 
     fn open_providers(
@@ -194,6 +239,7 @@ impl Player {
         start: Option<Duration>,
         end: Option<Duration>,
         providers: MediaProviders,
+        #[cfg(feature = "hwdec")] decoding: Decoding,
     ) -> Result<Self, PlayerError> {
         if let (Some(s), Some(e)) = (start, end)
             && e <= s
@@ -244,6 +290,8 @@ impl Player {
             end,
             pending_play: false,
             pending_seek: None,
+            #[cfg(feature = "hwdec")]
+            decoding,
             shown: None,
             ended: false,
             clock: None,
