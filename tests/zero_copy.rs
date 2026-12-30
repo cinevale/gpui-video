@@ -343,6 +343,8 @@ fn rss_kib() -> u64 {
 /// Ten minutes of mixed playback, every frame drawn: 4K HEVC 8-bit and 4K HEVC 10-bit PQ with zero copy, and the
 /// 1080p H.264 clip with zero copy and its sound playing; each seeks every few seconds and loops at its end. Open fds,
 /// RSS and GPU memory, sampled every 30 s after a minute's warm-up, don't grow from the first half to the second.
+/// Run it with `--release`: a debug build's wgpu loads the Vulkan validation layer by default, whose bookkeeping
+/// grew RSS ~10 MiB a minute here (~2.5 MiB a minute without the layer, flat in release).
 #[test]
 #[ignore = "needs VA-API with HEVC Main 10, a Vulkan GPU that imports its dmabufs, and a sound device; takes 10 minutes"]
 fn ten_minutes_of_mixed_playback_hold_no_fds_or_memory() {
@@ -365,7 +367,7 @@ fn ten_minutes_of_mixed_playback_hold_no_fds_or_memory() {
     })
     .collect();
     let started = Instant::now();
-    let mut samples = Vec::new();
+    let (mut samples, mut states) = (Vec::new(), Vec::new());
     let (mut next_sample, mut seeks) = (Duration::from_secs(60), 0u32);
     let mut next_seek: Vec<Duration> = players.iter().map(|p| p.1).collect();
     while started.elapsed() < Duration::from_secs(600) {
@@ -395,6 +397,8 @@ fn ten_minutes_of_mixed_playback_hold_no_fds_or_memory() {
         }
         if started.elapsed() >= next_sample {
             samples.push((fds(), rss_kib(), gpu_kib()));
+            let at = |p: &Player| format!("{:?} at {:.1}", p.state(), p.position().as_secs_f64());
+            states.push(players.iter().map(|p| (at(&p.2), p.3)).collect::<Vec<_>>());
             next_sample += Duration::from_secs(30);
         }
         if idle {
@@ -404,7 +408,8 @@ fn ten_minutes_of_mixed_playback_hold_no_fds_or_memory() {
     }
     let drawn: Vec<_> = players.iter().map(|p| (p.0, p.3)).collect();
     eprintln!(
-        "drawn {drawn:?}, {seeks} seeks; (fds, RSS KiB, GPU KiB) every 30 s from 60 s: {samples:?}"
+        "drawn {drawn:?}, {seeks} seeks; (fds, RSS KiB, GPU KiB) every 30 s from 60 s: {samples:?}; players' \
+         (state, frames) at each sample: {states:?}"
     );
     for (name, frames) in &drawn {
         // 10 minutes at 30 fps is 18,000; seeks and loops restart the clock, so ask for half.
@@ -414,14 +419,22 @@ fn ten_minutes_of_mixed_playback_hold_no_fds_or_memory() {
         );
     }
     let (first, second) = samples.split_at(samples.len() / 2);
-    let most = |half: &[(usize, u64, u64)]| {
-        half.iter().fold((0, 0, 0), |(f, r, g), &(fds, rss, gpu)| {
-            (f.max(fds), r.max(rss), g.max(gpu))
-        })
+    // Medians, not maxima: three players seeking hold a varying number of 4K surfaces at once, and one sample of a
+    // run that grew nothing caught 73 MiB more GPU memory than the rest. A leak moves the median.
+    let median = |half: &[(usize, u64, u64)]| {
+        let pick = |mut v: Vec<u64>| {
+            v.sort_unstable();
+            v[v.len() / 2]
+        };
+        (
+            pick(half.iter().map(|s| s.0 as u64).collect()),
+            pick(half.iter().map(|s| s.1).collect()),
+            pick(half.iter().map(|s| s.2).collect()),
+        )
     };
-    let (before, after) = (most(first), most(second));
-    // Slack for frames in flight across three players: 8 fds, two 4K P010 surfaces (48 MiB) of GPU memory, 32 MiB
-    // of RSS (decoder queues refill after a seek). A leak per frame or per seek grows well past these in 5 minutes.
+    let (before, after) = (median(first), median(second));
+    // Slack: 8 fds, 32 MiB of RSS (decoder queues refill after a seek), two 4K P010 surfaces (48 MiB) of GPU memory.
+    // A leak per frame or per seek grows well past these in 5 minutes.
     assert!(after.0 <= before.0 + 8, "open fds grew: {samples:?}");
     assert!(after.1 <= before.1 + 32 * 1024, "RSS grew: {samples:?}");
     assert!(
