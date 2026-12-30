@@ -51,8 +51,8 @@ pub struct Stats {
 /// without a new frame draws a clone of it (GPUI then doesn't upload it again). While the player is opening or
 /// playing, it asks GPUI for the next frame.
 ///
-/// With `hwdec`, open its player with `Player::open_with(.., decoding_for(window))`: frames that are dmabufs go to
-/// the renderer as they are.
+/// With `hwdec`, open its player with `Player::open_with(.., decoding_for(window, cx).await)`: frames that are dmabufs
+/// go to the renderer as they are.
 ///
 /// Open its window with `WindowOptions { inactive_frame_interval: None, .. }`: GPUI otherwise repaints an
 /// unfocused window at about 30 fps, and lumina, polled below the video's frame rate, hands out every frame in
@@ -282,19 +282,36 @@ impl Render for VideoView {
 
 /// How to decode for players shown in `window` (feature `hwdec`): on the GPU with frames handed to the renderer as
 /// dmabufs when it can import them, else on the GPU with frames copied to CPU memory. Call it with the window a
-/// [`VideoView`] goes in, and open its player with [`Player::open_with`].
+/// [`VideoView`] goes in, await the task (off the UI thread: it may probe the decoder), and open its player with
+/// [`Player::open_with`]. The task is ready at once when there's nothing to probe (macOS, or a renderer that can't
+/// import dmabufs).
 ///
 /// "Can import" is the renderer saying it imports dmabufs (`GpuSpecs::supports_dmabuf_video`) and running on a GPU
 /// of the same maker as the one VA-API decodes on: another GPU can't sample the decoder's tiled memory (NVIDIA's
 /// Vulkan driver refuses Intel's VA-API surfaces), and hwmedia's dmabuf frames carry no CPU copy to fall back on.
 #[cfg(feature = "hwdec")]
-#[must_use]
-pub fn decoding_for(window: &Window) -> crate::Decoding {
+pub fn decoding_for(window: &Window, cx: &gpui::App) -> gpui::Task<crate::Decoding> {
     #[cfg(target_os = "linux")]
     let vendor = crate::player::vaapi_vendor;
     #[cfg(not(target_os = "linux"))]
     let vendor = || None;
-    choose(window.gpu_specs().as_ref(), vendor)
+    match decide(window.gpu_specs(), vendor) {
+        Ok(decoding) => gpui::Task::ready(decoding),
+        Err(probe) => cx.background_executor().spawn(async move { probe() }),
+    }
+}
+
+/// [`decoding_for`]'s answer when it needs no decoder probe, else the probe as a job for a worker: the first vendor
+/// ask opens VA-API (milliseconds to longer, depending on the driver), so it never runs on the caller's thread.
+#[cfg(feature = "hwdec")]
+fn decide<V: FnOnce() -> Option<u16> + Send + 'static>(
+    specs: Option<gpui::GpuSpecs>,
+    vendor: V,
+) -> Result<crate::Decoding, impl FnOnce() -> crate::Decoding + Send + 'static> {
+    if !specs.as_ref().is_some_and(|s| s.supports_dmabuf_video) {
+        return Ok(crate::Decoding::Hardware);
+    }
+    Err(move || choose(specs.as_ref(), vendor))
 }
 
 /// Whether a zero-copy player must switch to CPU frames: the renderer no longer imports dmabufs (it refused one,
@@ -501,6 +518,47 @@ mod tests {
         assert_eq!(
             choose(Some(&intel_gl), || panic!("probed for a GL renderer")),
             Hardware
+        );
+    }
+
+    /// The decoder probe never runs on the thread that asks (the UI thread, in an app): it comes back as a job for a
+    /// worker, and a renderer that can't import dmabufs gets its answer without one.
+    #[cfg(feature = "hwdec")]
+    #[test]
+    fn the_decoder_is_probed_off_the_calling_thread() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let specs = |dmabuf: bool| gpui::GpuSpecs {
+            is_software_emulated: false,
+            device_name: "Intel(R) UHD Graphics (TGL GT1)".into(),
+            driver_name: String::new(),
+            driver_info: String::new(),
+            supports_dmabuf_video: dmabuf,
+        };
+        let probed = Arc::new(AtomicBool::new(false));
+        let decided = decide(Some(specs(true)), {
+            let probed = Arc::clone(&probed);
+            move || {
+                probed.store(true, Ordering::SeqCst);
+                Some(0x8086)
+            }
+        });
+        assert!(
+            !probed.load(Ordering::SeqCst),
+            "the probe ran on the calling thread"
+        );
+        let Err(probe) = decided else {
+            panic!("a dmabuf renderer needs the probe");
+        };
+        // The job runs on a worker in decoding_for; here, any other thread.
+        let decoding = std::thread::spawn(probe).join().expect("the probe job");
+        assert_eq!(decoding, crate::Decoding::HardwareZeroCopy);
+        assert!(probed.load(Ordering::SeqCst));
+        assert_eq!(
+            decide(Some(specs(false)), || panic!(
+                "probed for a renderer that can't import"
+            ))
+            .ok(),
+            Some(crate::Decoding::Hardware)
         );
     }
 

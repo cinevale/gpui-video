@@ -776,8 +776,8 @@ fn zero_copy_providers() -> MediaProviders {
 
 /// hwmedia's VA-API backend, probed once per process (it loads libva and opens the GPU's render node) and shared
 /// by every zero-copy player.
-// shortcut: the probe runs on the first caller's thread (decoding_for's, the UI thread: 3.0-3.4 ms once here, release)
-// and the render node stays open for the process; probe on a worker if a slower machine shows a hitch.
+// The probe runs on the first caller's thread: decoding_for asks on GPUI's background executor, never the UI thread
+// (3.0-3.4 ms once on Intel, release). The render node stays open for the process.
 #[cfg(all(feature = "hwdec", target_os = "linux"))]
 fn vaapi() -> Arc<hwmedia::VaapiBackend> {
     static VAAPI: std::sync::OnceLock<Arc<hwmedia::VaapiBackend>> = std::sync::OnceLock::new();

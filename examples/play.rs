@@ -18,18 +18,22 @@ use gpui_platform::application;
 use gpui_video::{Player, Source, VideoView};
 
 struct PlayWindow {
-    video: Entity<VideoView>,
+    // None until the player opens (after the decoding choice, which may probe the decoder off the UI thread).
+    video: Option<Entity<VideoView>>,
     focus: FocusHandle,
-    // Owned here so it ends with the window (AGENTS.md: no detached tasks).
-    _quit: Option<Task<()>>,
+    // Owned here so they end with the window (AGENTS.md: no detached tasks).
+    _opening: Option<Task<()>>,
+    quit: Option<Task<()>>,
 }
 
 impl PlayWindow {
     fn toggle(&mut self, cx: &mut Context<Self>) {
-        self.video.update(cx, |video, cx| {
-            video.player_mut().toggle();
-            cx.notify();
-        });
+        if let Some(video) = &self.video {
+            video.update(cx, |video, cx| {
+                video.player_mut().toggle();
+                cx.notify();
+            });
+        }
     }
 }
 
@@ -47,7 +51,7 @@ impl Render for PlayWindow {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.toggle(cx)),
             )
-            .child(self.video.clone())
+            .children(self.video.clone())
     }
 }
 
@@ -144,53 +148,62 @@ fn main() {
             ..Default::default()
         };
         let opening = cx.open_window(options, move |window, cx| {
-            let opened = Instant::now();
-            // With hwdec, how to decode depends on the window's renderer (zero copy only where it imports dmabufs).
+            // With hwdec, how to decode depends on the window's renderer (zero copy only where it imports dmabufs);
+            // choosing may probe the decoder, so it's awaited, not asked on the UI thread.
             #[cfg(feature = "hwdec")]
-            let player = Player::open_with(
-                &source,
-                seek,
-                None,
-                gpui_video::element::decoding_for(window),
-            );
-            #[cfg(not(feature = "hwdec"))]
-            let player = Player::open(&source, seek, None);
-            let mut player = player.unwrap_or_else(|e| {
-                eprintln!("can't open: {e}");
-                std::process::exit(1);
-            });
-            player.set_muted(mute);
-            for file in &subtitles {
-                if let Err(e) = player.add_subtitle(std::path::Path::new(file)) {
-                    eprintln!("{file}: {e}");
-                }
-            }
-            if quit_after.is_some() {
-                player.play();
-            }
-            let video = cx.new(|_| {
-                let mut view = VideoView::new(player);
-                view.set_crop(crop);
-                view.set_aspect(aspect);
-                view
-            });
+            let decoding = gpui_video::element::decoding_for(window, cx);
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
             cx.new(|cx| {
-                let quit = quit_after.map(|after| {
-                    cx.spawn(async move |this: gpui::WeakEntity<PlayWindow>, cx| {
-                        cx.background_executor().timer(after).await;
-                        // The window may already be closed; then there is nothing to report.
-                        let _ = this.update(cx, |this, cx| {
-                            report(this.video.read(cx), opened, after);
-                            cx.quit();
+                let opening = cx.spawn(async move |this: gpui::WeakEntity<PlayWindow>, cx| {
+                    #[cfg(feature = "hwdec")]
+                    let decoding = decoding.await;
+                    // The window may already be closed; then there is nothing to open.
+                    let _ = this.update(cx, |this, cx| {
+                        let opened = Instant::now();
+                        #[cfg(feature = "hwdec")]
+                        let player = Player::open_with(&source, seek, None, decoding);
+                        #[cfg(not(feature = "hwdec"))]
+                        let player = Player::open(&source, seek, None);
+                        let mut player = player.unwrap_or_else(|e| {
+                            eprintln!("can't open: {e}");
+                            std::process::exit(1);
                         });
-                    })
+                        player.set_muted(mute);
+                        for file in &subtitles {
+                            if let Err(e) = player.add_subtitle(std::path::Path::new(file)) {
+                                eprintln!("{file}: {e}");
+                            }
+                        }
+                        if quit_after.is_some() {
+                            player.play();
+                        }
+                        this.video = Some(cx.new(|_| {
+                            let mut view = VideoView::new(player);
+                            view.set_crop(crop);
+                            view.set_aspect(aspect);
+                            view
+                        }));
+                        this.quit = quit_after.map(|after| {
+                            cx.spawn(async move |this: gpui::WeakEntity<PlayWindow>, cx| {
+                                cx.background_executor().timer(after).await;
+                                // The window may already be closed; then there is nothing to report.
+                                let _ = this.update(cx, |this, cx| {
+                                    if let Some(video) = &this.video {
+                                        report(video.read(cx), opened, after);
+                                    }
+                                    cx.quit();
+                                });
+                            })
+                        });
+                        cx.notify();
+                    });
                 });
                 PlayWindow {
-                    video,
+                    video: None,
                     focus,
-                    _quit: quit,
+                    _opening: Some(opening),
+                    quit: None,
                 }
             })
         });
