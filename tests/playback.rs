@@ -213,6 +213,71 @@ fn poll_at_until(
     }
 }
 
+/// Regression: with sound, playback stalled in Buffering about 15% before the end (25.5 s into this 30 s clip).
+/// lumina's audio worker outran the device and its ring dropped sound, so the sound ran out early and its clock
+/// stopped; and once the sound (30.0 s) ended before the picture (30.066 s), the last frames never came due. The
+/// last 10 s, played to the end: it must end, on time, with the last frame (the pts ffprobe lists last).
+#[test]
+fn a_clip_with_sound_plays_to_its_end_in_real_time() {
+    let Some(path) = media(H264) else { return };
+    let Some(out) = common::run_tool(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "csv=p=0",
+            path.to_str().expect("UTF-8 media path"),
+        ],
+    ) else {
+        return;
+    };
+    let probed_last = String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|line| line.trim_end_matches(',').parse::<f64>().ok())
+        .fold(0.0, f64::max);
+    let mut player = Player::open(&Source::Path(path), Some(Duration::from_secs(20)), None)
+        .expect("valid source");
+    player.set_muted(true);
+    player.play();
+    let opened = Instant::now();
+    // When each frame arrived (s since open) and its pts (s).
+    let mut seen: Vec<(f64, f64)> = Vec::new();
+    poll_until(
+        &mut player,
+        Duration::from_secs(25),
+        "the end",
+        |p, frames| {
+            if let Some(frame) = frames.get(seen.len()) {
+                seen.push((opened.elapsed().as_secs_f64(), frame.pts.as_secs_f64()));
+            }
+            p.state() == State::Ended
+        },
+    );
+    let (first, last) = (seen[0].1, seen[seen.len() - 1].1);
+    assert!(
+        (last - probed_last).abs() < 0.001,
+        "last frame {last}, ffprobe's last pts {probed_last}"
+    );
+    // The pace, fitted over the frames a second in and later (lumina holds the first frame up to 500 ms while its
+    // audio clock starts): least squares, so one late frame doesn't decide it.
+    let steady: Vec<_> = seen.iter().filter(|(_, pts)| *pts >= first + 1.0).collect();
+    #[allow(clippy::cast_precision_loss, reason = "a few hundred frames")]
+    let n = steady.len() as f64;
+    let (mw, mp) = (
+        steady.iter().map(|s| s.0).sum::<f64>() / n,
+        steady.iter().map(|s| s.1).sum::<f64>() / n,
+    );
+    let pace = steady.iter().map(|s| (s.0 - mw) * (s.1 - mp)).sum::<f64>()
+        / steady.iter().map(|s| (s.0 - mw).powi(2)).sum::<f64>();
+    eprintln!("pace {pace:.4} over {n} frames, last frame {last}, ffprobe's last {probed_last}");
+    assert!((pace - 1.0).abs() < 0.01, "played at {pace:.4}x");
+}
+
 /// Regression: lumina seeks asynchronously, so a frame decoded before the seek reached its decode thread could be
 /// handed out after it: the preview frame at 0 s, with a 10 s start, when its decode thread was still in its
 /// metadata wait (frame_queue.rs:633-676, where commands wait). Three players at once make that wait likelier.
@@ -303,42 +368,44 @@ fn start_and_end_bound_playback() {
     assert!(frames.iter().all(|f| f.pts < end), "a frame past the end");
 }
 
+/// Regression: lumina kept handing out frames while paused, most visibly before its audio clock had started (the
+/// first frames after play; under load that's later), so a pause right after a frame was followed by up to four
+/// more. Paused twice: on the first frame, then a few frames in.
 #[test]
 fn pause_stops_the_clock() {
     let Some(mut player) = open_muted(H264) else {
         return;
     };
-    player.play();
-    poll_until(&mut player, OPEN, "playback", |_, frames| frames.len() >= 5);
-    player.pause();
-    assert_eq!(player.state(), State::Paused);
-    let paused_at = player.position();
-    // Watch for half a second: no frame past the pause and no movement of the clock.
-    let watch = Instant::now();
-    let frames = poll_until(
-        &mut player,
-        Duration::from_secs(2),
-        "the watch to end",
-        |_, _| watch.elapsed() >= Duration::from_millis(500),
-    );
-    let one_frame = Duration::from_millis(40);
-    assert!(
-        frames.iter().all(|f| f.pts <= paused_at + one_frame),
-        "frames after pause: {frames:?}"
-    );
-    assert!(
-        player.position() <= paused_at + one_frame,
-        "{:?} -> {:?}",
-        paused_at,
-        player.position()
-    );
-    player.play();
-    poll_until(
-        &mut player,
-        Duration::from_secs(5),
-        "playback to resume",
-        |p, _| p.position() > paused_at + one_frame,
-    );
+    for frames_before in [1, 5] {
+        player.play();
+        poll_until(&mut player, OPEN, "playback", |_, frames| {
+            frames.len() >= frames_before
+        });
+        player.pause();
+        assert_eq!(player.state(), State::Paused);
+        let paused_at = player.position();
+        // Watch for half a second: no frame after the pause and no movement of the clock.
+        let watch = Instant::now();
+        let frames = poll_until(
+            &mut player,
+            Duration::from_secs(2),
+            "the watch to end",
+            |_, _| watch.elapsed() >= Duration::from_millis(500),
+        );
+        let pts: Vec<_> = frames.iter().map(|f| f.pts).collect();
+        assert!(
+            pts.is_empty(),
+            "paused at {paused_at:?}, then frames {pts:?}"
+        );
+        assert_eq!(player.position(), paused_at);
+        player.play();
+        poll_until(
+            &mut player,
+            Duration::from_secs(5),
+            "playback to resume",
+            |p, _| p.position() > paused_at,
+        );
+    }
 }
 
 #[test]
