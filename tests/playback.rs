@@ -301,42 +301,44 @@ fn start_and_end_bound_playback() {
     assert!(frames.iter().all(|f| f.pts < end), "a frame past the end");
 }
 
+/// Regression: lumina kept handing out frames while paused, most visibly before its audio clock had started (the
+/// first frames after play; under load that's later), so a pause right after a frame was followed by up to four
+/// more. Paused twice: on the first frame, then a few frames in.
 #[test]
 fn pause_stops_the_clock() {
     let Some(mut player) = open_muted(H264) else {
         return;
     };
-    player.play();
-    poll_until(&mut player, OPEN, "playback", |_, frames| frames.len() >= 5);
-    player.pause();
-    assert_eq!(player.state(), State::Paused);
-    let paused_at = player.position();
-    // Watch for half a second: no frame past the pause and no movement of the clock.
-    let watch = Instant::now();
-    let frames = poll_until(
-        &mut player,
-        Duration::from_secs(2),
-        "the watch to end",
-        |_, _| watch.elapsed() >= Duration::from_millis(500),
-    );
-    let one_frame = Duration::from_millis(40);
-    assert!(
-        frames.iter().all(|f| f.pts <= paused_at + one_frame),
-        "frames after pause: {frames:?}"
-    );
-    assert!(
-        player.position() <= paused_at + one_frame,
-        "{:?} -> {:?}",
-        paused_at,
-        player.position()
-    );
-    player.play();
-    poll_until(
-        &mut player,
-        Duration::from_secs(5),
-        "playback to resume",
-        |p, _| p.position() > paused_at + one_frame,
-    );
+    for frames_before in [1, 5] {
+        player.play();
+        poll_until(&mut player, OPEN, "playback", |_, frames| {
+            frames.len() >= frames_before
+        });
+        player.pause();
+        assert_eq!(player.state(), State::Paused);
+        let paused_at = player.position();
+        // Watch for half a second: no frame after the pause and no movement of the clock.
+        let watch = Instant::now();
+        let frames = poll_until(
+            &mut player,
+            Duration::from_secs(2),
+            "the watch to end",
+            |_, _| watch.elapsed() >= Duration::from_millis(500),
+        );
+        let pts: Vec<_> = frames.iter().map(|f| f.pts).collect();
+        assert!(
+            pts.is_empty(),
+            "paused at {paused_at:?}, then frames {pts:?}"
+        );
+        assert_eq!(player.position(), paused_at);
+        player.play();
+        poll_until(
+            &mut player,
+            Duration::from_secs(5),
+            "playback to resume",
+            |p, _| p.position() > paused_at,
+        );
+    }
 }
 
 #[test]
