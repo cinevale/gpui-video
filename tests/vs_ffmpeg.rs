@@ -18,45 +18,11 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    AV1, H264, HEVC, HEVC_10BIT, HLG, PQ, SD_BT601, VP9, media, open_muted, poll_until, run_tool,
+    AV1, H264, HEVC, HEVC_10BIT, HLG, PQ, SD_BT601, VP9, diff_stats, draw, media, open_muted,
+    poll_until, run_tool,
 };
 use gpui::VideoImage;
 use gpui_video::convert::{Matrix, Transfer};
-
-/// Per-channel absolute differences: (max, mean, 99.9th percentile).
-fn diff_stats(ours: &[u8], theirs: &[u8], stride: usize, channel: usize) -> (u8, f64, u8) {
-    let mut histogram = [0u64; 256];
-    for (a, b) in ours
-        .iter()
-        .skip(channel)
-        .step_by(stride)
-        .zip(theirs.iter().skip(channel).step_by(stride))
-    {
-        histogram[usize::from(a.abs_diff(*b))] += 1;
-    }
-    let count: u64 = histogram.iter().sum();
-    let max = histogram.iter().rposition(|&n| n > 0).unwrap_or(0);
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "pixel counts are far below 2^52"
-    )]
-    let mean = histogram
-        .iter()
-        .enumerate()
-        .map(|(d, &n)| d as f64 * n as f64)
-        .sum::<f64>()
-        / count as f64;
-    let mut seen = 0;
-    let p999 = histogram
-        .iter()
-        .position(|&n| {
-            seen += n;
-            seen * 1000 >= count * 999
-        })
-        .unwrap_or(255);
-    let byte = |d: usize| u8::try_from(d).expect("a difference of bytes");
-    (byte(max), mean, byte(p999))
-}
 
 /// The first frame of `name` as lumina decodes it, repacked to NV12 or P010 by us and by `FFmpeg`, then drawn by the
 /// wgpu renderer and converted to BGRA by `FFmpeg`. Returns false when skipped.
@@ -275,45 +241,6 @@ fn tone_mapped_reference(path: &str, transfer: Transfer) -> Option<Vec<u8>> {
         bgra.extend([byte(b), byte(g), byte(r), 255]);
     }
     Some(bgra)
-}
-
-/// Draws `surface` with GPUI's wgpu renderer, offscreen at its own size; BGRA bytes, or `None` without a GPU.
-fn draw(surface: gpui::VideoSurface, width: u32, height: u32) -> Option<Vec<u8>> {
-    use gpui::{
-        Bounds, ContentMask, DevicePixels, PaintSurface, PlatformHeadlessRenderer, Point,
-        ScaledPixels, Scene, Size,
-    };
-    #[allow(clippy::cast_precision_loss, reason = "video sizes are exact in f32")]
-    let bounds = Bounds {
-        origin: Point::default(),
-        size: Size {
-            width: ScaledPixels(width as f32),
-            height: ScaledPixels(height as f32),
-        },
-    };
-    let mut scene = Scene::default();
-    scene.insert_primitive(PaintSurface {
-        order: 0,
-        bounds,
-        content_mask: ContentMask { bounds },
-        surface,
-    });
-    scene.finish();
-    let mut renderer = match gpui_renderer_wgpu::WgpuHeadlessRenderer::new() {
-        Ok(renderer) => renderer,
-        Err(e) => {
-            eprintln!("SKIPPED: no GPU adapter for the wgpu renderer ({e:#})");
-            return None;
-        }
-    };
-    let size = Size {
-        width: DevicePixels(i32::try_from(width).expect("small")),
-        height: DevicePixels(i32::try_from(height).expect("small")),
-    };
-    let image = renderer
-        .render_scene_to_image(&scene, size)
-        .expect("the renderer draws the frame");
-    Some(image.into_bytes())
 }
 
 #[test]

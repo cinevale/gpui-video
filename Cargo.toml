@@ -13,8 +13,11 @@ publish = false
 lumina-video-core = { git = "https://github.com/cinevale/lumina-video", rev = "acd5d1c18cdb25ec8093ee4815342a3879c96145" }
 # Our GPUI fork (main after its video-surface and HDR PRs): the element draws frames with `paint_surface`. No default
 # features: the library needs no image decoders or platform.
-gpui = { git = "https://github.com/cinevale/gpui", rev = "b98c5b5b453e43ca18fbcb0531529b905a727f16", default-features = false }
+gpui = { git = "https://github.com/cinevale/gpui", rev = "43594f83bae65e72fb34bf693873cd5bedf49486", default-features = false }
 thiserror = "2"
+# Feature `hwdec`: hwmedia's VA-API backend for zero copy (see the feature). cinevale/hwmedia (our fork of v0l/hwmedia) at the rev lumina pins,
+# MIT/Apache-2.0, pure Rust (loads libva at run time); already built through lumina's hwmedia feature.
+hwmedia = { git = "https://github.com/cinevale/hwmedia", rev = "d65b54e1cf243bcf1fab2a5d0f1fea680084e8ea", optional = true }
 # Screenshots as PNG (VideoFrame::save_png). Already built into every gpui-video build through gpui (resvg,
 # tiny-skia); pure Rust, MIT/Apache-2.0.
 png = "0.18"
@@ -35,10 +38,12 @@ getrandom = { version = "0.3", optional = true }
 [features]
 default = []
 torrents = ["dep:librqbit", "dep:tokio", "dep:getrandom"]
-# Hardware decoding: lumina's hwmedia provider (v0l/hwmedia at the rev lumina pins, MIT/Apache-2.0, pure Rust; it loads
+# Hardware decoding: lumina's hwmedia provider (our cinevale/hwmedia fork at the rev lumina pins, MIT/Apache-2.0, pure Rust; it loads
 # the drivers' libraries, libva or NVIDIA's, at run time) tries NVDEC, then VA-API, then V4L2 on Linux, with frames
 # copied to CPU memory. Streams it can't take (other codecs, 10-bit before VA-API Main 10, no device) decode in software as before.
-hwdec = ["lumina-video-core/hwmedia"]
+# Zero copy names hwmedia's VA-API backend (`HardwareZeroCopy`), so hwmedia is a direct dependency too, at the rev
+# lumina pins (one copy is built).
+hwdec = ["lumina-video-core/hwmedia", "dep:hwmedia"]
 
 [build-dependencies]
 # Finds libass (subtitle rendering, linked by src/ass.rs) through pkg-config. Already a build dependency of
@@ -47,11 +52,11 @@ pkg-config = "0.3"
 
 [dev-dependencies]
 # Opens a real window for examples/play.rs: the platform backend (X11 and Wayland on Linux).
-gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "b98c5b5b453e43ca18fbcb0531529b905a727f16", default-features = false, features = ["x11", "wayland"] }
+gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "43594f83bae65e72fb34bf693873cd5bedf49486", default-features = false, features = ["x11", "wayland"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The wgpu renderer GPUI uses on Linux, drawing offscreen: tests check it shows real frames in the right colours.
-gpui_renderer_wgpu = { git = "https://github.com/cinevale/gpui", rev = "b98c5b5b453e43ca18fbcb0531529b905a727f16", features = ["headless-renderer"] }
+gpui_renderer_wgpu = { git = "https://github.com/cinevale/gpui", rev = "43594f83bae65e72fb34bf693873cd5bedf49486", features = ["headless-renderer"] }
 
 # The AGENTS.md section 4 lint floor; allow a lint only per item, with a reason.
 [lints.rust]

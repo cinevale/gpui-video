@@ -11,7 +11,7 @@ use std::time::Duration;
 use common::{H264, HEVC, HEVC_10BIT, media, poll_until, run_tool};
 use gpui::{CpuFormat, VideoImage};
 use gpui_video::convert::PixelFormat;
-use gpui_video::{DecodePath, Player, Source, VideoFrame};
+use gpui_video::{DecodePath, Decoding, Player, Source, VideoFrame};
 
 const OPEN: Duration = Duration::from_secs(15);
 const PLAYED: Duration = Duration::from_secs(3);
@@ -46,7 +46,8 @@ fn container_pts(path: &std::path::Path) -> Vec<Duration> {
 /// Plays `name` muted for 3 s and returns the frames handed out and the decode path at the end.
 fn play(name: &str) -> (Vec<VideoFrame>, DecodePath, Vec<Duration>) {
     let path = media(name).expect("the reference media (scripts/fetch-media.sh)");
-    let mut player = Player::open(&Source::Path(path.clone()), None, None).expect("valid source");
+    let mut player = Player::open_with(&Source::Path(path.clone()), None, None, Decoding::Hardware)
+        .expect("valid source");
     player.set_muted(true);
     player.play();
     let frames = poll_until(&mut player, OPEN + PLAYED, "3 s of frames", |_, f| {

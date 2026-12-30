@@ -9,6 +9,8 @@
 
 mod ass;
 pub mod convert;
+#[cfg(all(target_os = "linux", feature = "hwdec"))]
+mod dmabuf;
 pub mod element;
 mod ff;
 pub mod player;
@@ -19,6 +21,8 @@ pub mod torrent;
 
 pub use convert::{ScreenshotError, VideoFrame};
 pub use element::VideoView;
+#[cfg(feature = "hwdec")]
+pub use player::Decoding;
 pub use player::{DecodePath, DecodePathInfo, Player, PlayerError, Source, State};
 pub use record::RecordError;
 pub use subtitles::{SubtitleError, SubtitleImage, SubtitleTrack};
