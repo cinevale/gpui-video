@@ -151,13 +151,20 @@ fn main() {
             // With hwdec, how to decode depends on the window's renderer (zero copy only where it imports dmabufs);
             // choosing may probe the decoder, so it's awaited, not asked on the UI thread.
             #[cfg(feature = "hwdec")]
-            let decoding = gpui_video::element::decoding_for(window, cx);
+            let (prepared, decoding) = (
+                gpui_video::element::prepare_hardware_decoding(cx),
+                gpui_video::element::decoding_for(window, cx),
+            );
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
             cx.new(|cx| {
                 let opening = cx.spawn(async move |this: gpui::WeakEntity<PlayWindow>, cx| {
+                    // An app starts the decoder's setup at launch; here it's awaited so the player opens warm.
                     #[cfg(feature = "hwdec")]
-                    let decoding = decoding.await;
+                    let decoding = {
+                        prepared.await;
+                        decoding.await
+                    };
                     // The window may already be closed; then there is nothing to open.
                     let _ = this.update(cx, |this, cx| {
                         let opened = Instant::now();

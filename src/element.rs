@@ -301,6 +301,24 @@ pub fn decoding_for(window: &Window, cx: &gpui::App) -> gpui::Task<crate::Decodi
     }
 }
 
+/// Starts the hardware decoder's one-time setup on a worker; call it when the app starts and keep the task. On macOS
+/// hwmedia probes every codec the first time a player opens (about 0.56 s on an M-series Mac: trial sessions for
+/// each codec, the encoders and audio), and every later player opens in milliseconds; started early, that wait is
+/// over before the user picks a video. Nothing to do elsewhere: on Linux [`decoding_for`] probes off the UI thread.
+#[cfg(feature = "hwdec")]
+pub fn prepare_hardware_decoding(cx: &gpui::App) -> gpui::Task<()> {
+    #[cfg(target_os = "macos")]
+    return cx.background_executor().spawn(async {
+        // Cached by hwmedia for the process (apple::backend's probe), so lumina's providers reuse it.
+        drop(hwmedia::default_backend());
+    });
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cx;
+        gpui::Task::ready(())
+    }
+}
+
 /// [`decoding_for`]'s answer when it needs no decoder probe, else the probe as a job for a worker: the first vendor
 /// ask opens VA-API (milliseconds to longer, depending on the driver), so it never runs on the caller's thread.
 #[cfg(feature = "hwdec")]
