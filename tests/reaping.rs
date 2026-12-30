@@ -1,6 +1,8 @@
 //! The thread-count tests (drop.rs, torrent.rs) count `/proc/self/task` right after joining: Linux can still list a
 //! joined thread for a moment.
 
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::path::PathBuf;

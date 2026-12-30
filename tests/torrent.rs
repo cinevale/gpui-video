@@ -210,6 +210,7 @@ fn wait(
 }
 
 /// Threads of ours serving a torrent (named "gpui-video torrent...", which Linux cuts to 15 bytes).
+#[cfg(target_os = "linux")]
 fn server_threads() -> usize {
     std::fs::read_dir("/proc/self/task").map_or(0, |tasks| {
         tasks
@@ -319,6 +320,8 @@ fn dropping_the_player_while_it_waits_for_pieces_returns_at_once() {
         "{:?}",
         player.state()
     );
+    // The thread checks read `/proc`; elsewhere only the drop's time is checked.
+    #[cfg(target_os = "linux")]
     assert!(
         server_threads() > 0,
         "the server runs while the player waits"
@@ -327,6 +330,7 @@ fn dropping_the_player_while_it_waits_for_pieces_returns_at_once() {
     drop(player);
     let took = start.elapsed();
     assert!(took < Duration::from_secs(2), "drop took {took:?}");
+    #[cfg(target_os = "linux")]
     assert!(
         common::after_reaping(|| server_threads() == 0),
         "the server's threads are joined: {} left",

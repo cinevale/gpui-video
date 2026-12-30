@@ -1,6 +1,8 @@
 //! Dropping a playing player stops every thread it started, promptly. Its own test binary: the thread count of
 //! the process is the measure, so no other test may run beside it.
 
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::time::{Duration, Instant};
