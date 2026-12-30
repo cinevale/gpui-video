@@ -35,6 +35,10 @@ getrandom = { version = "0.3", optional = true }
 [features]
 default = []
 torrents = ["dep:librqbit", "dep:tokio", "dep:getrandom"]
+# Hardware decoding: lumina's hwmedia provider (v0l/hwmedia at the rev lumina pins, MIT/Apache-2.0, pure Rust; it loads
+# the drivers' libraries, libva or NVIDIA's, at run time) tries NVDEC, then VA-API, then V4L2 on Linux, with frames
+# copied to CPU memory. Streams it can't take (other codecs, 10-bit before VA-API Main 10, no device) decode in software as before.
+hwdec = ["lumina-video-core/hwmedia"]
 
 [build-dependencies]
 # Finds libass (subtitle rendering, linked by src/ass.rs) through pkg-config. Already a build dependency of

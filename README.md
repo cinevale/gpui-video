@@ -15,8 +15,10 @@ primaries); `VideoView` draws it in a GPUI window with the fork's `paint_surface
 HLG to SDR (BT.2390, 203-nit white, 1000-nit peak assumed). Checked on Linux (wgpu) with
 H.264, HEVC 8 and 10-bit, VP9, AV1, MP4/WebM/MKV, BT.601 SD, PQ and HLG. Phase 3 adds the C++ player's rules:
 subtitles, paused-for-cache, recording, screenshots, crop and aspect, the RGBA fallback, and real-time pacing for
-clips without sound. Phase 4 (feature `torrents`) plays torrents while they download, through librqbit. Not yet:
-hardware frames, request headers, Windows, macOS.
+clips without sound. Phase 4 (feature `torrents`) plays torrents while they download, through librqbit. Feature
+`hwdec` decodes H.264 and 8-bit HEVC on the GPU through lumina's hwmedia provider (NVDEC, then VA-API, then V4L2),
+frames copied to CPU memory; other streams decode in software as before, and `Player::decode_path` says which
+decoder runs. Not yet: hardware frames without a copy, request headers, Windows, macOS.
 
 What doesn't show right yet, and why:
 - HDR is shown tone mapped to SDR on every display (no HDR output yet), assuming a 1000-nit peak: the stream's
@@ -63,6 +65,8 @@ itself (`default_providers()` in `CorePlayer::init_decoder`, player.rs:369, and 
 audio_decoder.rs:83), so no provider of ours reaches it, and `CorePlayer::with_decoder` (player.rs:230) leaves
 `audio_thread` `None` (player.rs:263): no sound. FFmpeg also has no public way to add a URL protocol. Over HTTP,
 lumina's own path is used, sound included, and the subtitle reader, the probe and recordings open the same URL.
+(That was lumina upstream; our fork takes providers, `CorePlayer::with_providers`, so a byte-source provider can
+replace the server later.)
 
 Measured on loopback (this machine, `tests/torrent.rs`, the 12 MB 1080p H.264 clip, 256 KiB pieces, moov at the
 end): first frame from a fresh torrent 213-225 ms unlimited, 591-600 ms with the seeder at 2 MiB/s; a seek to 25 s

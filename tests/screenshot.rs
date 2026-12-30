@@ -19,6 +19,15 @@ fn scratch(name: &str) -> PathBuf {
 fn first_frame_matches(name: &str, filter: &str) {
     let Some(path) = media(name) else { return };
     let path = path.to_str().expect("UTF-8 media path").to_owned();
+    let mut player = open_muted(name).expect("present");
+    player.play();
+    let frames = poll_until(
+        &mut player,
+        Duration::from_secs(20),
+        "a first frame",
+        |_, f| !f.is_empty(),
+    );
+    player.pause();
     let Some(theirs) = run_tool(
         "ffmpeg",
         &[
@@ -39,15 +48,6 @@ fn first_frame_matches(name: &str, filter: &str) {
     ) else {
         return;
     };
-    let mut player = open_muted(name).expect("present");
-    player.play();
-    let frames = poll_until(
-        &mut player,
-        Duration::from_secs(20),
-        "a first frame",
-        |_, f| !f.is_empty(),
-    );
-    player.pause();
     assert!(frames[0].pts < Duration::from_millis(100));
     let frame = player.current_frame().expect("a frame was shown");
     assert_eq!(frame.pts, frames.last().expect("frames").pts);
@@ -97,19 +97,15 @@ fn first_frame_matches(name: &str, filter: &str) {
 fn a_bt709_frame_saves_as_ffmpeg_converts_it() {
     // zscale, not swscale: swscale's fixed-point tables land 2 levels low on bright pixels (Y 219, Cb 129, Cr 136
     // is R 250.7 in BT.709; swscale says 249).
-    first_frame_matches(
-        H264,
-        "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,zscale=f=point:r=full:d=none,format=rgb24",
-    );
+    let bt709 = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,zscale=f=point:r=full:d=none,format=rgb24";
+    first_frame_matches(H264, bt709);
 }
 
 #[test]
 fn a_full_range_frame_saves_as_ffmpeg_converts_it() {
-    // Full-range H.264 decodes to I420 tagged BT.709, full range.
-    first_frame_matches(
-        YUVJ,
-        "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=pc,zscale=f=point:r=full:d=none,format=rgb24",
-    );
+    // Software (I420) and hardware (NV12) decoding alike give the coded samples tagged BT.709, full range.
+    let bt709_full = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=pc,zscale=f=point:r=full:d=none,format=rgb24";
+    first_frame_matches(YUVJ, bt709_full);
 }
 
 #[test]

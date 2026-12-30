@@ -19,7 +19,7 @@ pub mod torrent;
 
 pub use convert::{ScreenshotError, VideoFrame};
 pub use element::VideoView;
-pub use player::{Player, PlayerError, Source, State};
+pub use player::{DecodePath, DecodePathInfo, Player, PlayerError, Source, State};
 pub use record::RecordError;
 pub use subtitles::{SubtitleError, SubtitleImage, SubtitleTrack};
 #[cfg(feature = "torrents")]

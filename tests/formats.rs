@@ -11,8 +11,18 @@ use common::{
 };
 use gpui::{ColorPrimaries, TransferFunction, VideoColor, VideoImage};
 use gpui_video::convert::{PixelFormat, Range};
+use gpui_video::{DecodePath, Player};
 
 const OPEN: Duration = Duration::from_secs(20);
+
+/// Whether the GPU decodes `player`'s video (feature `hwdec`, with a hardware decoder): 8-bit H.264 and HEVC then
+/// come as NV12 instead of `FFmpeg`'s I420.
+fn hardware(player: &Player) -> bool {
+    matches!(
+        player.decode_path().map(|p| p.path),
+        Some(DecodePath::Hardware { .. })
+    )
+}
 
 /// Plays `name` for a few frames, checks size, format, colour and surface conversion, then seeks to 5 s. Returns
 /// the colour the surface carries to GPUI, or `None` when skipped.
@@ -30,6 +40,12 @@ fn plays_and_seeks(name: &str, size: (u32, u32), format: PixelFormat) -> Option<
         "{name}: lumina delivered {:?} {}x{}, colour {:?} (first frame {:?})",
         frames[0].format, frames[0].width, frames[0].height, frames[9].colour, frames[0].colour
     );
+    // hwmedia gives NV12 for 8-bit and P010 for 10-bit (VA-API Main 10); lumina's software decoder gives I420.
+    let format = match (hardware(&player), format) {
+        (true, PixelFormat::Yuv420p) => PixelFormat::Nv12,
+        (true, PixelFormat::Yuv420p10) => PixelFormat::P010,
+        (_, format) => format,
+    };
     for frame in &frames {
         assert_eq!((frame.width, frame.height), size);
         assert_eq!(frame.format, format);
@@ -121,7 +137,7 @@ fn hlg() {
 }
 
 /// Full-range H.264 comes out of lumina's software decoder as I420 (lumina `full-range-h264`; it was RGBA through
-/// swscale's BT.601 before) tagged full range: the samples
+/// swscale's BT.601 before) and out of the hardware decoder (`hwdec`) as NV12, both tagged full range: the samples
 /// must be the coded ones, as `FFmpeg`'s decode repacked without a range change.
 #[test]
 fn full_range_h264_plays_as_full_range_yuv() {
@@ -132,9 +148,14 @@ fn full_range_h264_plays_as_full_range_yuv() {
     let frames = poll_until(&mut player, OPEN, "10 frames", |_, f| f.len() >= 10);
     assert!(frames.windows(2).all(|w| w[0].pts < w[1].pts));
     let frame = &frames[0];
+    let format = if hardware(&player) {
+        PixelFormat::Nv12
+    } else {
+        PixelFormat::Yuv420p
+    };
     assert_eq!(
         (frame.width, frame.height, frame.format, frame.colour.range),
-        (1280, 720, PixelFormat::Yuv420p, Range::Full)
+        (1280, 720, format, Range::Full)
     );
     assert!(
         frame.pts < Duration::from_millis(100),
