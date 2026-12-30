@@ -51,6 +51,9 @@ pub struct Stats {
 /// without a new frame draws a clone of it (GPUI then doesn't upload it again). While the player is opening or
 /// playing, it asks GPUI for the next frame.
 ///
+/// With `hwdec`, open its player with `Player::open_with(.., decoding_for(window))`: frames that are dmabufs go to
+/// the renderer as they are.
+///
 /// Open its window with `WindowOptions { inactive_frame_interval: None, .. }`: GPUI otherwise repaints an
 /// unfocused window at about 30 fps, and lumina, polled below the video's frame rate, hands out every frame in
 /// turn instead of skipping, so the picture falls behind the sound (seen with 30 fps media under Xvfb).
@@ -265,6 +268,44 @@ impl Render for VideoView {
     }
 }
 
+/// How to decode for players shown in `window` (feature `hwdec`): on the GPU with frames handed to the renderer as
+/// dmabufs when it can import them, else on the GPU with frames copied to CPU memory. Call it with the window a
+/// [`VideoView`] goes in, and open its player with [`Player::open_with`].
+///
+/// "Can import" is the renderer saying it imports dmabufs (`GpuSpecs::supports_dmabuf_video`) and running on a GPU
+/// of the same maker as the one VA-API decodes on: another GPU can't sample the decoder's tiled memory (NVIDIA's
+/// Vulkan driver refuses Intel's VA-API surfaces), and hwmedia's dmabuf frames carry no CPU copy to fall back on.
+#[cfg(feature = "hwdec")]
+#[must_use]
+pub fn decoding_for(window: &Window) -> crate::Decoding {
+    #[cfg(target_os = "linux")]
+    let vendor = crate::player::vaapi_vendor;
+    #[cfg(not(target_os = "linux"))]
+    let vendor = || None;
+    choose(window.gpu_specs().as_ref(), vendor)
+}
+
+/// [`decoding_for`]'s choice from the renderer's specs and the decoder's PCI vendor (asked only when it matters).
+// shortcut: matches the maker by name in the renderer's device name, as GPUI gives no PCI id or DRM node; two GPUs
+// of one maker (an iGPU and a discrete card) would pass. Compare devices once GPUI exposes one.
+#[cfg(feature = "hwdec")]
+fn choose(specs: Option<&gpui::GpuSpecs>, vendor: impl FnOnce() -> Option<u16>) -> crate::Decoding {
+    let Some(specs) = specs.filter(|s| s.supports_dmabuf_video) else {
+        return crate::Decoding::Hardware;
+    };
+    let maker = match vendor() {
+        Some(0x8086) => "intel",
+        Some(0x1002) => "amd",
+        Some(0x10de) => "nvidia",
+        _ => return crate::Decoding::Hardware,
+    };
+    if specs.device_name.to_ascii_lowercase().contains(maker) {
+        crate::Decoding::HardwareZeroCopy
+    } else {
+        crate::Decoding::Hardware
+    }
+}
+
 /// Where a subtitle image goes: its canvas scaled to the height of the area the picture is shown in, its shape
 /// kept and centred across, as mpv letter-boxes bitmap subtitles (`osd_rescale_bitmaps` with a negative
 /// `compensate_par`), so a crop or aspect change doesn't squash them. Text canvases already have the area's shape.
@@ -377,6 +418,40 @@ mod tests {
         // Text is rendered at the shown size (here at scale 2): it lands where it was drawn, unscaled.
         let placed = place(shown, &image(100, 1300, 800, 80, (1920, 1440)));
         assert!(close(placed, rect(210.0, 650.0, 400.0, 40.0)), "{placed:?}");
+    }
+
+    #[cfg(feature = "hwdec")]
+    #[test]
+    fn zero_copy_only_on_a_renderer_that_imports_the_decoders_dmabufs() {
+        use crate::Decoding::{Hardware, HardwareZeroCopy};
+        let specs = |name: &str, dmabuf: bool| gpui::GpuSpecs {
+            is_software_emulated: false,
+            device_name: name.into(),
+            driver_name: String::new(),
+            driver_info: String::new(),
+            supports_dmabuf_video: dmabuf,
+        };
+        let intel = specs("Intel(R) UHD Graphics (TGL GT1)", true);
+        let nvidia = specs("NVIDIA GeForce RTX 3060 Laptop GPU", true);
+        let intel_gl = specs("Mesa Intel(R) UHD Graphics (TGL GT1)", false);
+        assert_eq!(choose(Some(&intel), || Some(0x8086)), HardwareZeroCopy);
+        assert_eq!(choose(Some(&nvidia), || Some(0x8086)), Hardware);
+        assert_eq!(choose(Some(&intel_gl), || Some(0x8086)), Hardware);
+        assert_eq!(choose(Some(&intel), || None), Hardware);
+        assert_eq!(choose(Some(&intel), || Some(0x1234)), Hardware);
+        assert_eq!(choose(None, || Some(0x8086)), Hardware);
+        assert_eq!(
+            choose(
+                Some(&specs("AMD Radeon RX 6600 (RADV NAVI23)", true)),
+                || Some(0x1002)
+            ),
+            HardwareZeroCopy
+        );
+        // The decoder isn't probed (VA-API opened) for a renderer that can't import anyway.
+        assert_eq!(
+            choose(Some(&intel_gl), || panic!("probed for a GL renderer")),
+            Hardware
+        );
     }
 
     #[test]

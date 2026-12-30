@@ -12,10 +12,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lumina_video_core::colour::ColourInfo;
-use lumina_video_core::media_backend::{StreamKind, default_providers};
+use lumina_video_core::ffmpeg_media;
+use lumina_video_core::media_backend::{MediaProviders, StreamKind, default_providers};
 use lumina_video_core::player::CorePlayer;
 use lumina_video_core::video::{VideoFrame as LuminaFrame, VideoState};
 
+pub use lumina_video_core::decode_path::{DecodePath, DecodePathInfo, DecodePathReason};
 pub use lumina_video_core::media_info::AudioTrack;
 
 use crate::convert::{Colour, ConvertError, VideoFrame};
@@ -28,6 +30,21 @@ pub const SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.25..=4.0;
 /// How long playback goes without a frame to show (decoder not at the end) before it counts as paused for cache.
 /// Longer than a local decoder's worst refill after a seek under load, so local files don't flicker into it.
 pub const STALL: Duration = Duration::from_millis(500);
+
+/// How a player decodes (feature `hwdec`).
+#[cfg(feature = "hwdec")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Decoding {
+    /// `FFmpeg` in software.
+    #[default]
+    Software,
+    /// The GPU's decoder (NVDEC, VA-API or V4L2, through lumina's hwmedia provider), with frames copied to CPU
+    /// memory. Works with any renderer.
+    Hardware,
+    /// The GPU's VA-API decoder, with frames handed to GPUI as dmabufs, no copy (Linux; elsewhere as `Hardware`).
+    /// Only for a renderer that imports them: [`crate::element::decoding_for`] chooses.
+    HardwareZeroCopy,
+}
 
 /// What to play.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,7 +153,8 @@ pub struct Player {
 }
 
 impl Player {
-    /// Starts opening `source`, paused at `start` (or the beginning); playback stops at `end` if given.
+    /// Starts opening `source`, paused at `start` (or the beginning); playback stops at `end` if given. Decodes in
+    /// software (with `hwdec`, [`Player::open_with`] chooses).
     /// Returns at once: opening continues on lumina's thread and [`Player::poll`] picks up the result.
     ///
     /// # Errors
@@ -146,6 +164,36 @@ impl Player {
         source: &Source,
         start: Option<Duration>,
         end: Option<Duration>,
+    ) -> Result<Self, PlayerError> {
+        Self::open_providers(source, start, end, ffmpeg_media::providers())
+    }
+
+    /// As [`Player::open`], decoding as `decoding` says. Hardware decoding falls back to software for streams the
+    /// GPU can't take (other codecs, 10-bit at the pinned hwmedia, no device) and after repeated decoder errors;
+    /// [`Player::decode_path`] says which runs.
+    ///
+    /// # Errors
+    /// As [`Player::open`].
+    #[cfg(feature = "hwdec")]
+    pub fn open_with(
+        source: &Source,
+        start: Option<Duration>,
+        end: Option<Duration>,
+        decoding: Decoding,
+    ) -> Result<Self, PlayerError> {
+        let providers = match decoding {
+            Decoding::Software => ffmpeg_media::providers(),
+            Decoding::Hardware => default_providers().unwrap_or_else(ffmpeg_media::providers),
+            Decoding::HardwareZeroCopy => zero_copy_providers(),
+        };
+        Self::open_providers(source, start, end, providers)
+    }
+
+    fn open_providers(
+        source: &Source,
+        start: Option<Duration>,
+        end: Option<Duration>,
+        providers: MediaProviders,
     ) -> Result<Self, PlayerError> {
         if let (Some(s), Some(e)) = (start, end)
             && e <= s
@@ -162,7 +210,7 @@ impl Player {
             }
             _ => (None, url),
         };
-        let mut core = CorePlayer::new(url.clone());
+        let mut core = CorePlayer::with_providers(url.clone(), Arc::new(providers));
         core.init_decoder();
         let probe_cancel = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&probe_cancel);
@@ -477,6 +525,13 @@ impl Player {
         self.core.duration()
     }
 
+    /// Which decoder decodes the video (hardware, naming the backend, or software, and why), once opened. With
+    /// the `hwdec` feature, a stream the hardware can't take, or a hardware decoder that fails, decodes in software.
+    #[must_use]
+    pub fn decode_path(&self) -> Option<DecodePathInfo> {
+        self.core.decode_path()
+    }
+
     /// The video's size in pixels, once known.
     #[must_use]
     pub fn dimensions(&self) -> Option<(u32, u32)> {
@@ -636,6 +691,47 @@ impl Drop for Player {
         }
         // `core` drops after this, stopping and joining lumina's threads (CorePlayer::drop).
     }
+}
+
+/// Software providers with hwmedia's VA-API decoder first, asked for dmabufs. VA-API, not hwmedia's default
+/// (NVDEC first): NVDEC's native frames are CUDA memory, which lumina refuses, handing playback to software.
+#[cfg(feature = "hwdec")]
+fn zero_copy_providers() -> MediaProviders {
+    #[cfg(target_os = "linux")]
+    {
+        use lumina_video_core::hwmedia_video::{HwmediaVideoProvider, OutputPreference};
+        let mut providers = ffmpeg_media::providers();
+        providers.hardware_video.push(Arc::new(
+            HwmediaVideoProvider::with_backend(vaapi()).with_output(OutputPreference::Native),
+        ));
+        providers
+    }
+    #[cfg(not(target_os = "linux"))]
+    default_providers().unwrap_or_else(ffmpeg_media::providers)
+}
+
+/// hwmedia's VA-API backend, probed once per process (it loads libva and opens the GPU's render node) and shared
+/// by every zero-copy player.
+// shortcut: the probe runs on the first caller's thread (decoding_for's, the UI thread: 3.0-3.4 ms once here, release)
+// and the render node stays open for the process; probe on a worker if a slower machine shows a hitch.
+#[cfg(all(feature = "hwdec", target_os = "linux"))]
+fn vaapi() -> Arc<hwmedia::VaapiBackend> {
+    static VAAPI: std::sync::OnceLock<Arc<hwmedia::VaapiBackend>> = std::sync::OnceLock::new();
+    Arc::clone(VAAPI.get_or_init(|| Arc::new(hwmedia::VaapiBackend::probe())))
+}
+
+/// The PCI vendor id of the GPU VA-API decodes on (0x8086 Intel, 0x1002 AMD, 0x10de NVIDIA), from sysfs; `None`
+/// without a VA-API decoder.
+#[cfg(all(feature = "hwdec", target_os = "linux"))]
+pub(crate) fn vaapi_vendor() -> Option<u16> {
+    use hwmedia::Backend;
+    let bus = vaapi()
+        .capabilities()
+        .entries
+        .iter()
+        .find_map(|entry| entry.device.as_ref()?.pci_bus_id.clone())?;
+    let vendor = std::fs::read_to_string(format!("/sys/bus/pci/devices/{bus}/vendor")).ok()?;
+    u16::from_str_radix(vendor.trim().trim_start_matches("0x"), 16).ok()
 }
 
 /// The URL lumina opens for `source`, refusing what it shouldn't open.
