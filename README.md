@@ -105,7 +105,7 @@ GPUI's window `libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfreetype-dev
 ```sh
 cargo build
 scripts/fetch-media.sh        # reference media (Big Buck Bunny, CC BY 3.0) into ~/.cache/cinevale-media
-cargo test                    # media tests are skipped, saying so, when the files aren't there
+cargo test                    # media tests fail, naming the file, when the media isn't there
 cargo test --features torrents  # also the torrent tests (offline: seeder and downloader on 127.0.0.1)
 cargo run --release --example play -- ~/.cache/cinevale-media/bbb-1080p-h264-30s.mp4
 ```

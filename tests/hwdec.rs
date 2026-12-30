@@ -45,7 +45,7 @@ fn container_pts(path: &std::path::Path) -> Vec<Duration> {
 
 /// Plays `name` muted for 3 s and returns the frames handed out and the decode path at the end.
 fn play(name: &str) -> (Vec<VideoFrame>, DecodePath, Vec<Duration>) {
-    let path = media(name).expect("the reference media (scripts/fetch-media.sh)");
+    let path = media(name);
     let mut player = Player::open_with(&Source::Path(path.clone()), None, None, Decoding::Hardware)
         .expect("valid source");
     player.set_muted(true);
@@ -140,7 +140,7 @@ fn hevc_decodes_in_hardware_with_every_frame() {
 #[ignore = "needs a hardware decoder with HEVC Main 10"]
 fn ten_bit_hevc_decodes_in_hardware_as_p010() {
     let frames = hardware(HEVC_10BIT, PixelFormat::P010, CpuFormat::P010);
-    let path = media(HEVC_10BIT).expect("played above");
+    let path = media(HEVC_10BIT);
     let theirs = run_tool(
         "ffmpeg",
         &[

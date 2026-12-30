@@ -1,4 +1,4 @@
-//! Playback against the reference media (skipped when it isn't downloaded).
+//! Playback against the reference media (failing when it isn't downloaded).
 
 mod common;
 
@@ -12,16 +12,14 @@ const OPEN: Duration = Duration::from_secs(15);
 
 #[test]
 fn opens_paused_with_ffprobes_duration_and_tracks() {
-    let Some(mut player) = open_muted(H264) else {
-        return;
-    };
+    let mut player = open_muted(H264);
     poll_until(&mut player, OPEN, "the file to open", |p, _| {
         p.state() != State::Opening
     });
     assert_eq!(player.state(), State::Paused);
     assert_eq!(player.dimensions(), Some((1920, 1080)));
     let duration = player.duration().expect("a file has a duration");
-    if let Some(probed) = common::ffprobe_duration(&media(H264).expect("present")) {
+    if let Some(probed) = common::ffprobe_duration(&media(H264)) {
         let diff = duration.abs_diff(probed);
         assert!(
             diff <= Duration::from_millis(100),
@@ -39,9 +37,7 @@ fn opens_paused_with_ffprobes_duration_and_tracks() {
 /// after its audio decoder opened the new stream (frame_queue.rs:1189-1197), and playback goes on from there.
 #[test]
 fn switching_audio_tracks_changes_the_decoded_stream() {
-    let Some(mut player) = open_muted(MKV) else {
-        return;
-    };
+    let mut player = open_muted(MKV);
     player.play();
     poll_until(&mut player, OPEN, "playing", |p, frames| {
         frames.len() > 5 && p.audio_tracks().len() == 2
@@ -68,9 +64,7 @@ fn switching_audio_tracks_changes_the_decoded_stream() {
 
 #[test]
 fn frames_arrive_in_order_with_colour() {
-    let Some(mut player) = open_muted(H264) else {
-        return;
-    };
+    let mut player = open_muted(H264);
     player.play();
     let frames = poll_until(&mut player, OPEN, "30 frames", |_, frames| {
         frames.len() >= 30
@@ -101,9 +95,7 @@ fn frames_arrive_in_order_with_colour() {
 
 #[test]
 fn hevc_plays() {
-    let Some(mut player) = open_muted(HEVC) else {
-        return;
-    };
+    let mut player = open_muted(HEVC);
     player.play();
     let frames = poll_until(&mut player, OPEN, "30 HEVC frames", |_, frames| {
         frames.len() >= 30
@@ -119,9 +111,7 @@ fn hevc_plays() {
 /// pause between, since each play re-anchored lumina's pacing.
 #[test]
 fn a_silent_clip_plays_in_real_time() {
-    let Some(mut player) = open_muted(HEVC) else {
-        return;
-    };
+    let mut player = open_muted(HEVC);
     for stretch in 0..2 {
         player.play();
         let mut start = None;
@@ -151,7 +141,7 @@ fn a_silent_clip_plays_in_real_time() {
 /// polling goes on. A silent clip, so our clock (not lumina's audio clock) decides.
 #[test]
 fn poll_at_picks_the_frame_due_at_the_display_time() {
-    let Some(path) = media(HEVC) else { return };
+    let path = media(HEVC);
     let Some(cues) = ffprobe_cues(&path, "v:0") else {
         return;
     };
@@ -219,7 +209,7 @@ fn poll_at_until(
 /// last 10 s, played to the end: it must end, on time, with the last frame (the pts ffprobe lists last).
 #[test]
 fn a_clip_with_sound_plays_to_its_end_in_real_time() {
-    let Some(path) = media(H264) else { return };
+    let path = media(H264);
     let Some(out) = common::run_tool(
         "ffprobe",
         &[
@@ -284,7 +274,7 @@ fn a_clip_with_sound_plays_to_its_end_in_real_time() {
 /// lumina's seeks are exact, so no frame after a seek may be earlier than its target.
 #[test]
 fn no_frame_from_before_a_seek() {
-    let Some(path) = media(H264) else { return };
+    let path = media(H264);
     let start = Duration::from_secs(10);
     std::thread::scope(|scope| {
         for _ in 0..3 {
@@ -318,9 +308,7 @@ fn no_frame_from_before_a_seek() {
 
 #[test]
 fn seek_lands_near_the_target() {
-    let Some(mut player) = open_muted(H264) else {
-        return;
-    };
+    let mut player = open_muted(H264);
     player.play();
     poll_until(&mut player, OPEN, "a first frame", |_, frames| {
         !frames.is_empty()
@@ -351,7 +339,7 @@ fn seek_lands_near_the_target() {
 
 #[test]
 fn start_and_end_bound_playback() {
-    let Some(path) = media(H264) else { return };
+    let path = media(H264);
     let (start, end) = (Duration::from_secs(10), Duration::from_secs(11));
     let mut player =
         Player::open(&Source::Path(path), Some(start), Some(end)).expect("valid range");
@@ -373,9 +361,7 @@ fn start_and_end_bound_playback() {
 /// more. Paused twice: on the first frame, then a few frames in.
 #[test]
 fn pause_stops_the_clock() {
-    let Some(mut player) = open_muted(H264) else {
-        return;
-    };
+    let mut player = open_muted(H264);
     for frames_before in [1, 5] {
         player.play();
         poll_until(&mut player, OPEN, "playback", |_, frames| {
@@ -410,7 +396,7 @@ fn pause_stops_the_clock() {
 
 #[test]
 fn broken_files_fail_without_hanging() {
-    let Some(path) = media(H264) else { return };
+    let path = media(H264);
     let dir = std::env::temp_dir().join(format!("gpui-video-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     // A copy cut to its first megabyte (the index is at the end), and bytes that aren't video at all.
@@ -442,7 +428,7 @@ fn broken_files_fail_without_hanging() {
 /// integration soak: a 4K player stuck after seeking from 9.9 s).
 #[test]
 fn a_seek_after_the_decoder_reached_the_end_plays_again() {
-    let Some(path) = media(HEVC) else { return };
+    let path = media(HEVC);
     let mut player = Player::open(&Source::Path(path), Some(Duration::from_secs(9)), None)
         .expect("valid source");
     player.play();

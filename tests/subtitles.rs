@@ -1,4 +1,4 @@
-//! Subtitles against the reference media and synthetic files made here (skipped without the media or ffmpeg):
+//! Subtitles against the reference media and synthetic files made here (failing without the media; skipped without ffmpeg):
 //! embedded SRT and ASS tracks, an added file, files beside the video, and bitmap (PGS) subtitles, each checked
 //! against its cue times while playing.
 
@@ -109,7 +109,7 @@ fn colour_and_height(image: &SubtitleImage, bgr: [u8; 3]) -> (usize, f64) {
 
 #[test]
 fn embedded_tracks_are_listed_and_the_default_shows_in_its_cue_times() {
-    let Some(path) = media(MKV) else { return };
+    let path = media(MKV);
     let mut player = open(&path);
     poll_until(&mut player, OPEN, "the tracks", |p, _| {
         !p.subtitle_tracks().is_empty()
@@ -161,7 +161,7 @@ fn embedded_tracks_are_listed_and_the_default_shows_in_its_cue_times() {
 
 #[test]
 fn the_ass_track_keeps_its_styling_and_turning_subtitles_off_hides_them() {
-    let Some(path) = media(MKV) else { return };
+    let path = media(MKV);
     let mut player = open(&path);
     poll_until(&mut player, OPEN, "the tracks", |p, _| {
         p.subtitle_tracks().len() == 2
@@ -200,7 +200,7 @@ fn the_ass_track_keeps_its_styling_and_turning_subtitles_off_hides_them() {
 
 #[test]
 fn seeking_shows_the_cue_at_the_new_place() {
-    let Some(path) = media(MKV) else { return };
+    let path = media(MKV);
     let Some(cues) = common::ffprobe_cues(&path, "s:0") else {
         return;
     };
@@ -228,7 +228,7 @@ fn seeking_shows_the_cue_at_the_new_place() {
 /// A video beside its subtitle files, as a user's folder would be: a copy of the H.264 clip (small: the first
 /// 10 s), `clip.en.srt` and `clip.fr.ass` with known cues.
 fn folder_with_subtitles(name: &str) -> Option<(PathBuf, PathBuf)> {
-    let source = media(H264)?;
+    let source = media(H264);
     let dir = scratch(name);
     let video = dir.join("clip.mp4");
     run_tool(
@@ -331,7 +331,7 @@ fn an_added_file_is_selected_and_bad_files_are_refused() {
 
 #[test]
 fn bitmap_subtitles_show_as_pictures_in_their_times() {
-    let Some(source) = media(H264) else { return };
+    let source = media(H264);
     let dir = scratch("pgs");
     let Some(sup) = common::synthetic_pgs(&dir.join("synthetic.sup"), &[(1.0, 3.0), (5.0, 7.0)])
     else {

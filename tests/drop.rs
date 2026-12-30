@@ -1,6 +1,8 @@
 //! Dropping a playing player stops every thread it started, promptly. Its own test binary: the thread count of
 //! the process is the measure, so no other test may run beside it.
 
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::time::{Duration, Instant};
@@ -17,9 +19,7 @@ fn threads() -> Vec<String> {
 
 #[test]
 fn dropping_a_playing_player_is_prompt_and_leaves_no_thread() {
-    let Some(path) = common::media(common::H264) else {
-        return;
-    };
+    let path = common::media(common::H264);
     let before = threads();
     let mut player = Player::open(&Source::Path(path), None, None).expect("valid source");
     player.set_muted(true);
