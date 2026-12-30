@@ -15,7 +15,7 @@ mod common;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use common::{H264, HEVC_10BIT, UHD_HEVC, VP9, diff_stats, draw, media, scene};
+use common::{H264, HEVC_10BIT, PQ, UHD_HEVC, VP9, diff_stats, draw, media, scene};
 use gpui::PlatformHeadlessRenderer;
 use gpui_video::convert::{ConvertError, PixelFormat};
 use gpui_video::{DecodePath, Decoding, Player, ScreenshotError, Source, VideoFrame};
@@ -76,8 +76,9 @@ fn draws_like_software(name: &str, decoding: Decoding, count: usize) {
         compared += 1;
         for channel in 0..3 {
             let (max, mean, p999) = diff_stats(ours, theirs, 4, channel);
+            // The same renderer and shader draw both, from the same decoded samples: every pixel within 3 levels.
             assert!(
-                mean <= 1.0 && p999 <= 24,
+                max <= 3,
                 "{name} {decoding:?} at {pts:?}, channel {channel}: mean {mean}, p99.9 {p999}, max {max} (all \
                  black is a renderer that couldn't import the frame: see this file's header)"
             );
@@ -174,6 +175,19 @@ fn zero_copy_4k_hevc_draws_like_software() {
     draws_like_software(UHD_HEVC, Decoding::HardwareZeroCopy, 60);
 }
 
+/// 10-bit HEVC (Main 10) through VA-API as P010 dmabufs (cinevale/hwmedia `vaapi-main10`), drawn without a copy:
+/// 1080p SDR, and 4K PQ (tone mapped by the renderer).
+#[test]
+#[ignore = "needs VA-API with HEVC Main 10 and a Vulkan GPU that imports its dmabufs"]
+fn zero_copy_10bit_hevc_draws_like_software() {
+    for (name, count) in [(HEVC_10BIT, 150), (PQ, 30)] {
+        play(name, Decoding::HardwareZeroCopy, 1, |frame| {
+            assert_eq!(frame.format, PixelFormat::P010, "{name}");
+        });
+        draws_like_software(name, Decoding::HardwareZeroCopy, count);
+    }
+}
+
 /// The fallback when the renderer can't import (`decoding_for` picks `Hardware`): any GPU draws these.
 #[test]
 #[ignore = "needs VA-API"]
@@ -181,24 +195,22 @@ fn hardware_with_cpu_copies_draws_like_software() {
     draws_like_software(H264, Decoding::Hardware, 100);
 }
 
-/// Streams VA-API can't take with zero copy (10-bit at the pinned hwmedia, VP9 through lumina's hwmedia route) step
-/// down to software decoding, and still play with CPU frames.
+/// Streams VA-API can't take with zero copy (VP9 through lumina's hwmedia route) step down to software decoding,
+/// and still play with CPU frames.
 #[test]
 #[ignore = "needs VA-API"]
 fn zero_copy_steps_down_to_software_for_what_vaapi_cant_decode() {
-    for (name, format) in [
-        (HEVC_10BIT, PixelFormat::Yuv420p10),
-        (VP9, PixelFormat::Yuv420p),
-    ] {
-        let mut formats = Vec::new();
-        let path = play(name, Decoding::HardwareZeroCopy, 5, |frame| {
-            assert!(frame.dmabuf().is_none(), "{name}: a dmabuf frame");
-            frame.to_surface().expect("a CPU frame converts");
-            formats.push(frame.format);
-        });
-        assert_eq!(path, DecodePath::Software, "{name}");
-        assert!(formats.iter().all(|&f| f == format), "{name}: {formats:?}");
-    }
+    let mut formats = Vec::new();
+    let path = play(VP9, Decoding::HardwareZeroCopy, 5, |frame| {
+        assert!(frame.dmabuf().is_none(), "a dmabuf frame");
+        frame.to_surface().expect("a CPU frame converts");
+        formats.push(frame.format);
+    });
+    assert_eq!(path, DecodePath::Software);
+    assert!(
+        formats.iter().all(|&f| f == PixelFormat::Yuv420p),
+        "{formats:?}"
+    );
 }
 
 /// A frame GPUI still holds after its player is dropped (a window closing mid-playback) keeps its decoder surface

@@ -86,7 +86,9 @@ fn assert_every_frame(name: &str, frames: &[VideoFrame], container: &[Duration])
     }
 }
 
-fn hardware(name: &str) {
+/// Plays `name` in hardware: every frame comes out as `format` (hwmedia gives NV12 for 8-bit, P010 for 10-bit;
+/// lumina's software decoder would give I420 or 10-bit I420) and becomes `cpu` planes for the renderer.
+fn hardware(name: &str, format: PixelFormat, cpu: CpuFormat) -> Vec<VideoFrame> {
     let (frames, path, container) = play(name);
     let DecodePath::Hardware { backend } = &path else {
         panic!("{name}: decoded in software ({path:?})");
@@ -97,10 +99,14 @@ fn hardware(name: &str) {
             .any(|b| backend.ends_with(b)),
         "{name}: backend {backend}"
     );
-    // lumina's software decoder gives these as I420; hwmedia gives NV12.
-    assert!(frames.iter().all(|f| f.format == PixelFormat::Nv12));
+    assert!(
+        frames.iter().all(|f| f.format == format),
+        "{name}: {:?}",
+        frames[0].format
+    );
     assert_every_frame(name, &frames, &container);
-    assert_eq!(cpu_format(&frames[0]), CpuFormat::Nv12);
+    assert_eq!(cpu_format(&frames[0]), cpu);
+    frames
 }
 
 /// The format of the CPU planes `frame` becomes for the renderer.
@@ -119,23 +125,60 @@ fn cpu_format(frame: &VideoFrame) -> CpuFormat {
 #[test]
 #[ignore = "needs a hardware decoder"]
 fn h264_decodes_in_hardware_with_every_frame() {
-    hardware(H264);
+    hardware(H264, PixelFormat::Nv12, CpuFormat::Nv12);
 }
 
 #[test]
 #[ignore = "needs a hardware decoder"]
 fn hevc_decodes_in_hardware_with_every_frame() {
-    hardware(HEVC);
+    hardware(HEVC, PixelFormat::Nv12, CpuFormat::Nv12);
 }
 
-/// hwmedia (at the rev lumina pins) decodes 8-bit video only, so 10-bit HEVC stays on software decoding and keeps
-/// its depth (P010 to the renderer) instead of losing it in an 8-bit hardware copy.
+/// 10-bit HEVC (Main 10) decodes in hardware to P010 (hwmedia with VA-API Main 10, cinevale/hwmedia `vaapi-main10`)
+/// and keeps its depth: the planes handed to the renderer are `FFmpeg`'s own `p010le` decode, word for word.
 #[test]
-#[ignore = "needs a hardware decoder"]
-fn ten_bit_hevc_stays_in_software_with_its_depth() {
-    let (frames, path, container) = play(HEVC_10BIT);
-    assert_eq!(path, DecodePath::Software);
-    assert!(frames.iter().all(|f| f.format == PixelFormat::Yuv420p10));
-    assert_every_frame(HEVC_10BIT, &frames, &container);
-    assert_eq!(cpu_format(&frames[0]), CpuFormat::P010);
+#[ignore = "needs a hardware decoder with HEVC Main 10"]
+fn ten_bit_hevc_decodes_in_hardware_as_p010() {
+    let frames = hardware(HEVC_10BIT, PixelFormat::P010, CpuFormat::P010);
+    let path = media(HEVC_10BIT).expect("played above");
+    let theirs = run_tool(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-i",
+            path.to_str().expect("UTF-8 media path"),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "p010le",
+            "-",
+        ],
+    )
+    .expect("ffmpeg is needed for the reference frame");
+    assert!(
+        frames[0].pts < Duration::from_millis(100),
+        "first frame at {:?}",
+        frames[0].pts
+    );
+    let surface = frames[0].to_surface().expect("a CPU frame");
+    #[allow(
+        irrefutable_let_patterns,
+        reason = "VideoImage's other variants exist on other platforms"
+    )]
+    let VideoImage::Cpu(planes) = &surface.image else {
+        panic!("CPU frames become CPU planes")
+    };
+    let ours = [&planes.y()[..], &planes.cb_cr()[..]].concat();
+    assert_eq!(ours.len(), theirs.len(), "P010 sizes");
+    let differing = ours
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(theirs.as_chunks::<2>().0)
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(differing, 0, "P010 words differing from FFmpeg's p010le");
 }
