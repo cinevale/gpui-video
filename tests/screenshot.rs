@@ -1,5 +1,5 @@
-//! Screenshots: the current frame saved as a PNG, against `FFmpeg`'s own RGB conversion of the same frame (skipped
-//! without the media or ffmpeg).
+//! Screenshots: the current frame saved as a PNG, against `FFmpeg`'s own RGB conversion of the same frame (failing
+//! without the media; skipped without ffmpeg).
 
 mod common;
 
@@ -17,9 +17,9 @@ fn scratch(name: &str) -> PathBuf {
 
 /// Saves the first frame of `name` and compares the PNG with `FFmpeg`'s conversion using `filter`.
 fn first_frame_matches(name: &str, filter: &str) {
-    let Some(path) = media(name) else { return };
+    let path = media(name);
     let path = path.to_str().expect("UTF-8 media path").to_owned();
-    let mut player = open_muted(name).expect("present");
+    let mut player = open_muted(name);
     player.play();
     let frames = poll_until(
         &mut player,
@@ -110,9 +110,7 @@ fn a_full_range_frame_saves_as_ffmpeg_converts_it() {
 
 #[test]
 fn a_screenshot_that_cant_be_written_says_so_and_leaves_nothing() {
-    let Some(mut player) = open_muted(H264) else {
-        return;
-    };
+    let mut player = open_muted(H264);
     player.play();
     let frames = poll_until(&mut player, Duration::from_secs(20), "a frame", |_, f| {
         !f.is_empty()

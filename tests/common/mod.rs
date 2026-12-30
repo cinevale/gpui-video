@@ -20,24 +20,22 @@ pub const MKV: &str = "bbb-1080p-tracks-30s.mkv";
 pub const YUVJ: &str = "bbb-720p-yuvj420p-10s.mp4";
 pub const UHD_HEVC: &str = "bbb-2160p-hevc-10s.mp4";
 
-/// A reference file from `$CINEVALE_MEDIA` (default `~/.cache/cinevale-media`), or `None` after saying why the test
-/// is skipped.
-pub fn media(name: &str) -> Option<PathBuf> {
+/// A reference file from `$CINEVALE_MEDIA` (default `~/.cache/cinevale-media`). Panics when it isn't there: a
+/// machine without the media must not see the media tests pass.
+pub fn media(name: &str) -> PathBuf {
     let dir = std::env::var_os("CINEVALE_MEDIA")
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/cinevale-media"))
-        });
-    let path = dir.map(|d| d.join(name));
-    match path {
-        Some(path) if path.is_file() => Some(path),
-        _ => {
-            eprintln!(
-                "SKIPPED: {name} not found; set CINEVALE_MEDIA or run scripts/fetch-media.sh"
-            );
-            None
-        }
-    }
+        })
+        .expect("CINEVALE_MEDIA or HOME is set");
+    let path = dir.join(name);
+    assert!(
+        path.is_file(),
+        "reference media {name} not found in {}: set CINEVALE_MEDIA to the media folder or run scripts/fetch-media.sh",
+        dir.display()
+    );
+    path
 }
 
 /// Polls `player` (as a view's repaints would) until `done` says so, failing the test after `timeout`.
@@ -124,12 +122,11 @@ pub fn ffprobe_cues(path: &std::path::Path, stream: &str) -> Option<Vec<(f64, f6
     )
 }
 
-/// Opens a reference file muted, or `None` (saying why) if it isn't downloaded.
-pub fn open_muted(name: &str) -> Option<Player> {
-    let path = media(name)?;
-    let mut player = Player::open(&Source::Path(path), None, None).expect("valid source");
+/// Opens a reference file muted (panicking, as `media` does, if it isn't downloaded).
+pub fn open_muted(name: &str) -> Player {
+    let mut player = Player::open(&Source::Path(media(name)), None, None).expect("valid source");
     player.set_muted(true);
-    Some(player)
+    player
 }
 
 /// SYNTHETIC: writes a PGS (Blu-ray, `.sup`) bitmap subtitle file showing a text box at (640, 900) in a 1920x1080

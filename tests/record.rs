@@ -1,5 +1,5 @@
 //! Recording (mpv's `stream-record`) against the reference media: a finished file is whole and playable, and a
-//! recording killed mid-way never leaves a file that looks complete. Skipped without the media or ffprobe.
+//! recording killed mid-way never leaves a file that looks complete. Fails without the media; skipped without ffprobe.
 
 mod common;
 
@@ -50,9 +50,7 @@ fn probe(path: &Path) -> Option<(f64, String)> {
 
 #[test]
 fn a_recording_is_finished_whole_with_every_stream() {
-    let Some(mut player) = open_muted(MKV) else {
-        return;
-    };
+    let mut player = open_muted(MKV);
     let dir = scratch("whole");
     let path = dir.join("recording.mkv");
     player.play();
@@ -95,9 +93,7 @@ fn a_recording_is_finished_whole_with_every_stream() {
 
 #[test]
 fn dropping_the_player_finishes_the_recording() {
-    let Some(mut player) = open_muted(MKV) else {
-        return;
-    };
+    let mut player = open_muted(MKV);
     let dir = scratch("drop");
     // Matroska: the MKV's SRT and ASS tracks don't fit in MP4, whose muxer refuses them (the recording fails).
     let path = dir.join("recording.mkv");
@@ -123,7 +119,7 @@ fn child_records_until_killed() {
     let Some(path) = std::env::var_os(CHILD_ENV) else {
         return;
     };
-    let mut player = open_muted(MKV).expect("the parent checked the media");
+    let mut player = open_muted(MKV);
     player.play();
     player
         .start_recording(Path::new(&path))
@@ -138,9 +134,8 @@ fn child_records_until_killed() {
 
 #[test]
 fn a_killed_recording_never_looks_complete() {
-    if media(MKV).is_none() {
-        return;
-    }
+    // Fails here, not in the child, without the media.
+    media(MKV);
     let dir = scratch("kill");
     let path = dir.join("recording.mkv");
     let mut child = Command::new(std::env::current_exe().expect("this test binary"))
@@ -164,7 +159,7 @@ fn a_killed_recording_never_looks_complete() {
     assert!(part(&path).exists(), "the partial data stays as .part");
 
     // The next recording to the same name replaces the stale .part and finishes whole.
-    let mut player = open_muted(MKV).expect("checked above");
+    let mut player = open_muted(MKV);
     player.play();
     poll_until(&mut player, OPEN, "playing", |_, frames| frames.len() > 3);
     player.start_recording(&path).expect("recording starts");

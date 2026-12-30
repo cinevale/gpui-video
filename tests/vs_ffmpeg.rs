@@ -1,4 +1,4 @@
-//! Our frames against `FFmpeg`'s own conversion of the same frame (skipped without the media or ffmpeg):
+//! Our frames against `FFmpeg`'s own conversion of the same frame (failing without the media; skipped without ffmpeg):
 //! - the planes handed to GPUI, bit-exact: NV12 for 8-bit sources against `FFmpeg`'s `nv12`, P010 for 10-bit ones
 //!   against its `p010le`;
 //! - what GPUI's wgpu renderer draws from them (offscreen, at the frame's own size), against `FFmpeg`'s YUV→RGB with
@@ -25,11 +25,9 @@ use gpui::VideoImage;
 use gpui_video::convert::{Matrix, Transfer};
 
 /// The first frame of `name` as lumina decodes it, repacked to NV12 or P010 by us and by `FFmpeg`, then drawn by the
-/// wgpu renderer and converted to BGRA by `FFmpeg`. Returns false when skipped.
+/// wgpu renderer and converted to BGRA by `FFmpeg`. Returns false when skipped (no ffmpeg or GPU).
 fn compare(name: &str, ten_bit: bool) -> bool {
-    let Some(path) = media(name) else {
-        return false;
-    };
+    let path = media(name);
     let path = path.to_str().expect("UTF-8 media path").to_owned();
     let packing = if ten_bit { "p010le" } else { "nv12" };
     let Some(theirs_planes) = run_tool(
@@ -52,7 +50,7 @@ fn compare(name: &str, ten_bit: bool) -> bool {
     ) else {
         return false;
     };
-    let mut player = open_muted(name).expect("present");
+    let mut player = open_muted(name);
     player.play();
     let frames = poll_until(
         &mut player,

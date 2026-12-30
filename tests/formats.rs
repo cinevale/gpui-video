@@ -1,4 +1,4 @@
-//! Every reference format opens, plays, seeks and converts, with the colour its tags say (skipped when the media
+//! Every reference format opens, plays, seeks and converts, with the colour its tags say (fails when the media
 //! isn't downloaded).
 
 mod common;
@@ -25,11 +25,11 @@ fn hardware(player: &Player) -> bool {
 }
 
 /// Plays `name` for a few frames, checks size, format, colour and surface conversion, then seeks to 5 s. Returns
-/// the colour the surface carries to GPUI, or `None` when skipped.
+/// the colour the surface carries to GPUI, or `None` when ffprobe isn't there.
 fn plays_and_seeks(name: &str, size: (u32, u32), format: PixelFormat) -> Option<VideoColor> {
-    let path = media(name)?;
+    let path = media(name);
     let want_colour = ffprobe_colour(&path)?;
-    let mut player = open_muted(name).expect("present");
+    let mut player = open_muted(name);
     player.play();
     let frames = poll_until(&mut player, OPEN, "10 frames", |_, f| f.len() >= 10);
     assert!(
@@ -141,9 +141,9 @@ fn hlg() {
 /// must be the coded ones, as `FFmpeg`'s decode repacked without a range change.
 #[test]
 fn full_range_h264_plays_as_full_range_yuv() {
-    let Some(path) = media(YUVJ) else { return };
+    let path = media(YUVJ);
     let path = path.to_str().expect("UTF-8 media path").to_owned();
-    let mut player = open_muted(YUVJ).expect("present");
+    let mut player = open_muted(YUVJ);
     player.play();
     let frames = poll_until(&mut player, OPEN, "10 frames", |_, f| f.len() >= 10);
     assert!(frames.windows(2).all(|w| w[0].pts < w[1].pts));
@@ -196,9 +196,7 @@ fn full_range_h264_plays_as_full_range_yuv() {
 #[test]
 fn mkv_with_tracks() {
     plays_and_seeks(MKV, (1920, 1080), PixelFormat::Yuv420p);
-    let Some(mut player) = open_muted(MKV) else {
-        return;
-    };
+    let mut player = open_muted(MKV);
     poll_until(&mut player, OPEN, "the file to open", |p, _| {
         p.state() != gpui_video::State::Opening
     });

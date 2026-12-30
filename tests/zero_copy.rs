@@ -22,7 +22,7 @@ use gpui_video::{DecodePath, Decoding, Player, ScreenshotError, Source, VideoFra
 
 /// Opens `name` muted with `decoding`, playing.
 fn open(name: &str, decoding: Decoding) -> Player {
-    let path = media(name).expect("the reference media (scripts/fetch-media.sh)");
+    let path = media(name);
     let mut player =
         Player::open_with(&Source::Path(path), None, None, decoding).expect("valid source");
     player.set_muted(true);
@@ -283,7 +283,7 @@ fn gpu_kib() -> u64 {
 #[test]
 #[ignore = "needs VA-API and a Vulkan GPU that imports its dmabufs; takes 2 minutes"]
 fn two_minutes_of_4k_zero_copy_hold_no_fds_or_gpu_memory() {
-    let path = media(UHD_HEVC).expect("the reference media (scripts/fetch-media.sh)");
+    let path = media(UHD_HEVC);
     let mut renderer = gpui_renderer_wgpu::WgpuHeadlessRenderer::new().expect("a GPU");
     let mut player = Player::open_with(&Source::Path(path), None, None, Decoding::HardwareZeroCopy)
         .expect("valid source");
@@ -357,7 +357,7 @@ fn ten_minutes_of_mixed_playback_hold_no_fds_or_memory() {
     ]
     .into_iter()
     .map(|(name, every)| {
-        let path = media(name).expect("the reference media (scripts/fetch-media.sh)");
+        let path = media(name);
         let mut player =
             Player::open_with(&Source::Path(path), None, None, Decoding::HardwareZeroCopy)
                 .expect("valid source");

@@ -1,5 +1,5 @@
 //! Buffering over the network (mpv's `paused-for-cache`), against a local HTTP server that stalls mid-file:
-//! playback pauses while data is missing and resumes when it comes. Skipped without the media.
+//! playback pauses while data is missing and resumes when it comes. Fails without the media.
 
 mod common;
 
@@ -168,15 +168,13 @@ fn pauses_for_cache_and_resumes(path: &std::path::Path) {
 
 #[test]
 fn a_stalled_stream_with_sound_pauses_for_cache_and_resumes() {
-    if let Some(path) = media(MKV) {
-        pauses_for_cache_and_resumes(&path);
-    }
+    pauses_for_cache_and_resumes(&media(MKV));
 }
 
 #[test]
 fn a_stalled_stream_without_sound_pauses_for_cache_and_resumes() {
     // The H.264 clip's video alone: no audio clock, so our own clock must stop while data is missing.
-    let Some(source) = media(H264) else { return };
+    let source = media(H264);
     let dir = std::env::temp_dir().join(format!("gpui-video-cache-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let silent = dir.join("silent.mkv");

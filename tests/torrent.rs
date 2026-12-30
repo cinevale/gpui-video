@@ -1,6 +1,6 @@
 //! Torrents played while they download, all on this computer: a `.torrent` is made from a reference clip, a
 //! librqbit session seeds it on 127.0.0.1 (throttled where a test needs a slow peer) and a second session
-//! downloads it while the player plays it. No DHT, trackers, local discovery or `UPnP`. Skipped without the media.
+//! downloads it while the player plays it. No DHT, trackers, local discovery or `UPnP`. Fails without the media.
 
 #![cfg(feature = "torrents")]
 
@@ -227,7 +227,7 @@ fn open(swarm: &Swarm) -> Player {
 
 #[test]
 fn plays_while_downloading_from_a_slow_seeder_buffering_when_it_catches_up() {
-    let Some(clip) = media(H264) else { return };
+    let clip = media(H264);
     let _turn = together();
     // 192 KiB/s, below the clip's 3.4 Mbit/s: playback keeps running into the download's edge. (Before the player
     // counted frames held back by a stopped audio clock as waiting, this played slowly and said `Playing`.)
@@ -255,7 +255,7 @@ fn plays_while_downloading_from_a_slow_seeder_buffering_when_it_catches_up() {
 
 #[test]
 fn seeking_past_the_download_edge_waits_then_lands_there() {
-    let Some(clip) = media(H264) else { return };
+    let clip = media(H264);
     let _turn = together();
     let swarm = swarm(&clip, Some(2048 * KIB), None);
     let mut player = open(&swarm);
@@ -304,7 +304,7 @@ fn seeking_past_the_download_edge_waits_then_lands_there() {
 
 #[test]
 fn dropping_the_player_while_it_waits_for_pieces_returns_at_once() {
-    let Some(clip) = media(H264) else { return };
+    let clip = media(H264);
     let _turn = alone();
     // 16 KiB/s: the end of the file, where the index is, takes seconds to come; the player is still opening.
     let swarm = swarm(&clip, Some(16 * KIB), None);
@@ -367,7 +367,7 @@ fn stalls_without_ending(player: &mut Player, after: Duration, hold: Duration) -
 
 #[test]
 fn the_seeder_leaving_buffers_and_its_return_resumes_playback() {
-    let Some(clip) = media(H264) else { return };
+    let clip = media(H264);
     let _turn = together();
     let swarm = swarm(&clip, Some(256 * KIB), None);
     let mut player = open(&swarm);
@@ -408,7 +408,7 @@ fn the_seeder_leaving_buffers_and_its_return_resumes_playback() {
 
 #[test]
 fn a_corrupt_piece_shows_as_buffering_not_an_end() {
-    let Some(clip) = media(H264) else { return };
+    let clip = media(H264);
     let _turn = together();
     let size = usize::try_from(std::fs::metadata(&clip).expect("the clip").len()).expect("small");
     // A megabyte at 40 %: the seeder's own hash check rejects those pieces, so they never come.
@@ -432,7 +432,7 @@ fn a_corrupt_piece_shows_as_buffering_not_an_end() {
 
 #[test]
 fn subtitles_and_recording_read_the_torrent_too() {
-    let Some(clip) = media(MKV) else { return };
+    let clip = media(MKV);
     let _turn = together();
     let swarm = swarm(&clip, None, None);
     // A file the torrent doesn't have is refused at once.
@@ -477,7 +477,7 @@ fn subtitles_and_recording_read_the_torrent_too() {
 #[test]
 #[ignore = "measurement: cargo test --features torrents --test torrent -- --ignored --nocapture"]
 fn measure_first_frame_and_seek_past_the_edge() {
-    let Some(clip) = media(H264) else { return };
+    let clip = media(H264);
     let _turn = together();
     for (label, upload) in [("unlimited", None), ("2 MiB/s", Some(2048 * KIB))] {
         for run in 1..=3 {
