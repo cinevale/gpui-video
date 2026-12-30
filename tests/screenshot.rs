@@ -104,11 +104,11 @@ fn a_bt709_frame_saves_as_ffmpeg_converts_it() {
 }
 
 #[test]
-fn an_rgba_frame_saves_as_lumina_made_it() {
-    // lumina's RGBA fallback uses swscale's default BT.601 (see formats.rs).
+fn a_full_range_frame_saves_as_ffmpeg_converts_it() {
+    // Full-range H.264 decodes to I420 tagged BT.709, full range.
     first_frame_matches(
         YUVJ,
-        "scale=in_color_matrix=bt601:in_range=pc:out_range=pc:flags=bilinear",
+        "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=pc,zscale=f=point:r=full:d=none,format=rgb24",
     );
 }
 
