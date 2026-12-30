@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 # Our lumina-video fork, pinned by exact rev (AGENTS.md section 3); changes land there, nothing goes upstream. lumina
 # decodes, plays audio and paces frames; default features (ffmpeg, device-audio) are the ones the player needs.
-lumina-video-core = { git = "https://github.com/cinevale/lumina-video", rev = "1e9c505181a5a8d2d17a537b96857fa02f93249c" }
+lumina-video-core = { git = "https://github.com/cinevale/lumina-video", rev = "acd5d1c18cdb25ec8093ee4815342a3879c96145" }
 # Our GPUI fork (main after its video-surface and HDR PRs): the element draws frames with `paint_surface`. No default
 # features: the library needs no image decoders or platform.
 gpui = { git = "https://github.com/cinevale/gpui", rev = "b98c5b5b453e43ca18fbcb0531529b905a727f16", default-features = false }
@@ -37,7 +37,7 @@ default = []
 torrents = ["dep:librqbit", "dep:tokio", "dep:getrandom"]
 # Hardware decoding: lumina's hwmedia provider (v0l/hwmedia at the rev lumina pins, MIT/Apache-2.0, pure Rust; it loads
 # the drivers' libraries, libva or NVIDIA's, at run time) tries NVDEC, then VA-API, then V4L2 on Linux, with frames
-# copied to CPU memory. Streams it can't take (other codecs, 10-bit, no device) decode in software as before.
+# copied to CPU memory. Streams it can't take (other codecs, 10-bit before VA-API Main 10, no device) decode in software as before.
 hwdec = ["lumina-video-core/hwmedia"]
 
 [build-dependencies]
