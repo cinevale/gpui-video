@@ -1,27 +1,27 @@
 //! Torrents played while they download (feature `torrents`): one file of a librqbit torrent, served to lumina over
 //! a loopback HTTP endpoint from librqbit's seekable stream, which fetches the pieces at the read position first.
 //!
-//! Why HTTP and not an `FFmpeg` custom I/O context: lumina opens every source by URL with its own providers
-//! (`CorePlayer::init_decoder` calls `default_providers()`, `player.rs:369`, and its audio thread opens the URL
-//! again the same way, `audio_decoder.rs:83`), so a demuxer of ours never reaches it; `CorePlayer::with_decoder`
-//! (`player.rs:230`) takes our decoder but leaves `audio_thread` `None` (`player.rs:263`): no sound. An
-//! `http://127.0.0.1` URL goes through lumina's own path, sound included, and the subtitle and recording readers
-//! open it too.
+//! [`ByteSource`] is the other way in: `FFmpeg` reads librqbit's stream itself through custom I/O (lumina's
+//! `ByteSourceDemuxerProvider`, given to `CorePlayer::with_providers`), no socket. The player still uses the
+//! loopback server: its probe, subtitle and recording readers open the source by URL.
 
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::io::SeekFrom;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use librqbit::ManagedTorrent;
+use lumina_video_core::ffmpeg_media::ByteSourceDemuxerProvider;
+use lumina_video_core::media_backend::DemuxerProvider;
 use tokio::io::{
     AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio::net::TcpStream;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::runtime::Runtime;
+use tokio::sync::{Semaphore, oneshot, watch};
 
 /// Connections served at once for one player: its video and audio readers, the probe, subtitles, a recording, and
 /// a reconnect after a seek. librqbit lends a stream one of its 8 blocking permits for as long as it's open
@@ -66,11 +66,132 @@ impl fmt::Debug for TorrentFile {
     }
 }
 
+/// The length of `source`'s file.
+fn file_len(source: &TorrentFile) -> Result<u64, String> {
+    source
+        .torrent
+        .with_metadata(|m| m.file_infos.get(source.file).map(|f| f.len))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("the torrent has no file {}", source.file))
+}
+
+/// A one-worker multi-thread runtime: librqbit's stream reads through `block_in_place`, which panics on a
+/// current-thread runtime.
+fn runtime() -> Result<Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("gpui-video torrent")
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// One torrent file as bytes for `FFmpeg`'s custom I/O: [`ByteSource::demuxer`] goes into the `MediaProviders`
+/// given to lumina's `CorePlayer::with_providers` (with any URL; it isn't opened).
+///
+/// Each open gets its own librqbit stream (one of its 8 blocking permits while it lives), read on the opening
+/// thread. Dropping this ends every read and open still waiting for a piece with an error, so drop it before the
+/// player: lumina joins its threads on drop.
+pub struct ByteSource {
+    torrent: Arc<ManagedTorrent>,
+    file: usize,
+    runtime: Arc<Runtime>,
+    stop: watch::Sender<bool>,
+}
+
+impl ByteSource {
+    /// Reads `source`.
+    ///
+    /// # Errors
+    /// A message if the torrent has no metadata yet, no such file, or the runtime can't start.
+    pub fn start(source: &TorrentFile) -> Result<Self, String> {
+        file_len(source)?;
+        Ok(Self {
+            torrent: Arc::clone(&source.torrent),
+            file: source.file,
+            runtime: Arc::new(runtime()?),
+            stop: watch::channel(false).0,
+        })
+    }
+
+    /// The demuxer provider reading this file.
+    #[must_use]
+    pub fn demuxer(&self) -> Arc<dyn DemuxerProvider> {
+        let (torrent, file) = (Arc::clone(&self.torrent), self.file);
+        let (runtime, stop) = (Arc::clone(&self.runtime), self.stop.subscribe());
+        Arc::new(ByteSourceDemuxerProvider::new(move |_url| {
+            let mut stop = stop.clone();
+            let stream = runtime.block_on(until_stopped(&mut stop, async {
+                Arc::clone(&torrent)
+                    .stream(file)
+                    .await
+                    .map_err(std::io::Error::other)
+            }))?;
+            Ok(Box::new(Reader {
+                runtime: Arc::clone(&runtime),
+                stream,
+                stop,
+            }))
+        }))
+    }
+}
+
+impl Drop for ByteSource {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+    }
+}
+
+/// `work`, or an error once the [`ByteSource`] is dropped.
+async fn until_stopped<T>(
+    stop: &mut watch::Receiver<bool>,
+    work: impl Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    tokio::select! {
+        biased;
+        // A dropped sender means stopped too.
+        _ = stop.wait_for(|stopped| *stopped) => Err(std::io::ErrorKind::ConnectionAborted.into()),
+        done = work => done,
+    }
+}
+
+/// One open of a [`ByteSource`].
+struct Reader<S> {
+    // Shared by the readers: the last one may outlive the `ByteSource`.
+    runtime: Arc<Runtime>,
+    stream: S,
+    stop: watch::Receiver<bool>,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> Read for Reader<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Self {
+            runtime,
+            stream,
+            stop,
+        } = self;
+        runtime.block_on(until_stopped(stop, stream.read(buf)))
+    }
+}
+
+impl<S: tokio::io::AsyncSeek + Unpin> Seek for Reader<S> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let Self {
+            runtime,
+            stream,
+            stop,
+        } = self;
+        runtime.block_on(until_stopped(stop, stream.seek(pos)))
+    }
+}
+
 /// Serves one torrent file at `url` on 127.0.0.1 until dropped.
 ///
 /// Threads: one thread of ours runs a one-worker tokio runtime with the listener and its connections; `Drop` stops
 /// it, which closes every connection (a reader waiting for a piece gets an error at once), and joins it.
-pub(crate) struct Server {
+// Public only for tests/torrent.rs, which compares it with `ByteSource`.
+#[doc(hidden)]
+pub struct Server {
     url: String,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
@@ -81,12 +202,8 @@ impl Server {
     ///
     /// # Errors
     /// A message if the torrent has no metadata yet, no such file, or the listener or its thread can't start.
-    pub(crate) fn start(source: &TorrentFile) -> Result<Self, String> {
-        let len = source
-            .torrent
-            .with_metadata(|m| m.file_infos.get(source.file).map(|f| f.len))
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("the torrent has no file {}", source.file))?;
+    pub fn start(source: &TorrentFile) -> Result<Self, String> {
+        let len = file_len(source)?;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -102,13 +219,7 @@ impl Server {
             len,
             path,
         };
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("gpui-video torrent")
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
-        // Multi-thread: librqbit's stream reads through `block_in_place`, which panics on a current-thread runtime.
+        let runtime = runtime()?;
         let thread = std::thread::Builder::new()
             .name("gpui-video torrent server".into())
             .spawn(move || {
@@ -124,7 +235,8 @@ impl Server {
     }
 
     /// The URL lumina opens.
-    pub(crate) fn url(&self) -> &str {
+    #[must_use]
+    pub fn url(&self) -> &str {
         &self.url
     }
 }

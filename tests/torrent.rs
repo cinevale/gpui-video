@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{H264, MKV, media};
+use gpui_video::torrent::{ByteSource, Server};
 use gpui_video::{Player, Source, State, TorrentFile};
 use librqbit::limits::LimitsConfig;
 use librqbit::spawn_utils::BlockingSpawner;
@@ -21,6 +22,8 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerOptions, ManagedTorrent, Session,
     SessionOptions, create_torrent,
 };
+use lumina_video_core::player::CorePlayer;
+use lumina_video_core::video::VideoState;
 
 const WAIT: Duration = Duration::from_secs(60);
 const KIB: u32 = 1024;
@@ -506,6 +509,240 @@ fn measure_first_frame_and_seek_past_the_edge() {
                  after {:?}",
                 start.elapsed()
             );
+        }
+    }
+}
+
+/// lumina's player on a torrent, reading through the loopback server (today's way) or a [`ByteSource`]. The
+/// server or source is dropped first, ending reads that wait for pieces, as `Player` does with its server.
+struct Core {
+    guard: Option<Box<dyn std::any::Any + Send>>,
+    core: CorePlayer,
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.guard.take();
+    }
+}
+
+fn core(swarm: &Swarm, byte_source: bool) -> Core {
+    let file = TorrentFile::new(Arc::clone(&swarm.torrent), 0);
+    let mut providers = lumina_video_core::ffmpeg_media::providers();
+    let (guard, url): (Box<dyn std::any::Any + Send>, String) = if byte_source {
+        let source = ByteSource::start(&file).expect("a byte source");
+        providers.demuxer = source.demuxer();
+        (Box::new(source), "torrent:0".into())
+    } else {
+        let server = Server::start(&file).expect("a server");
+        let url = server.url().to_owned();
+        (Box::new(server), url)
+    };
+    let mut core = CorePlayer::with_providers(url, Arc::new(providers));
+    core.set_muted(true);
+    core.init_decoder();
+    Core {
+        guard: Some(guard),
+        core,
+    }
+}
+
+/// Polls `core` (playing it once open) until it hands out a frame whose pts passes `until`; returns how long it
+/// took and the pts.
+fn core_frame(
+    core: &mut CorePlayer,
+    what: &str,
+    until: impl Fn(Duration) -> bool,
+) -> (Duration, Duration) {
+    let start = Instant::now();
+    loop {
+        if !core.is_initialized() {
+            if core.check_init_complete() {
+                core.play();
+            }
+        } else if let Some(frame) = core.poll_frame()
+            && until(frame.pts)
+        {
+            return (start.elapsed(), frame.pts);
+        }
+        assert!(
+            !matches!(core.state(), VideoState::Error(_)),
+            "{what}: {:?}",
+            core.state()
+        );
+        assert!(
+            start.elapsed() < WAIT,
+            "timed out waiting for {what}: {:?}",
+            core.state()
+        );
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[test]
+fn a_byte_source_plays_a_torrent_and_seeks_past_the_download_edge() {
+    let clip = media(H264);
+    let _turn = together();
+    let swarm = swarm(&clip, Some(2048 * KIB), None);
+    // A file the torrent doesn't have is refused at once.
+    assert!(ByteSource::start(&TorrentFile::new(Arc::clone(&swarm.torrent), 7)).is_err());
+    let mut player = core(&swarm, true);
+    let (first, _) = core_frame(&mut player.core, "the first frame", |_| true);
+    let (total, here) = (swarm.torrent.stats().total_bytes, swarm.downloaded());
+    assert!(
+        here < total * 6 / 10,
+        "{here} of {total} bytes already here: not a seek past the edge"
+    );
+    let target = Duration::from_secs(25);
+    player.core.seek(target);
+    let (landed, pts) = core_frame(&mut player.core, "a frame from the seek target", |pts| {
+        pts + Duration::from_millis(100) >= target
+    });
+    assert!(pts < target + Duration::from_secs(1), "landed at {pts:?}");
+    let (_, later) = core_frame(&mut player.core, "playback on from there", |p| {
+        p > pts + Duration::from_millis(500)
+    });
+    eprintln!(
+        "first frame after {first:?}; seek past the edge ({here} of {total} bytes): {pts:?} after {landed:?}, then {later:?}"
+    );
+}
+
+/// Drops `player` (its byte source first) and checks it returned at once and every thread of ours is gone.
+fn drops_at_once(player: Core) {
+    let start = Instant::now();
+    // On another thread, so a drop that never returns fails the test instead of hanging it.
+    let (dropped, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(player);
+        let _ = dropped.send(());
+    });
+    done.recv_timeout(Duration::from_secs(2))
+        .unwrap_or_else(|_| panic!("the player's drop didn't return within 2 s"));
+    let took = start.elapsed();
+    #[cfg(target_os = "linux")]
+    assert!(
+        common::after_reaping(|| server_threads() == 0),
+        "the byte source's runtime is joined: {} threads left",
+        server_threads()
+    );
+    eprintln!("dropped in {took:?}");
+}
+
+#[test]
+fn dropping_a_byte_source_player_while_it_opens_on_missing_pieces_returns_at_once() {
+    let clip = media(H264);
+    let _turn = alone();
+    // 16 KiB/s: the player is still opening after a second.
+    let swarm = swarm(&clip, Some(16 * KIB), None);
+    let mut player = core(&swarm, true);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        assert!(
+            !player.core.check_init_complete(),
+            "opened at 16 KiB/s within a second"
+        );
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    #[cfg(target_os = "linux")]
+    assert!(
+        server_threads() > 0,
+        "the byte source's runtime runs while the player waits"
+    );
+    drops_at_once(player);
+}
+
+#[test]
+fn dropping_a_byte_source_player_mid_seek_past_the_edge_returns_at_once() {
+    let clip = media(H264);
+    let _turn = alone();
+    let size = usize::try_from(std::fs::metadata(&clip).expect("the clip").len()).expect("small");
+    // The seeder's copy is bad from 75 % to 95 %: the pieces at the seek target (25 s, about 83 %) never come.
+    let swarm = swarm(&clip, None, Some(size * 3 / 4..size * 19 / 20));
+    let mut player = core(&swarm, true);
+    core_frame(&mut player.core, "the first frame", |_| true);
+    let target = Duration::from_secs(25);
+    player.core.seek(target);
+    // For a second, polling: no frame from the target, the decode thread waits on the missing pieces.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        let landed = player
+            .core
+            .poll_frame()
+            .is_some_and(|f| f.pts + Duration::from_millis(100) >= target);
+        assert!(!landed, "a frame from pieces that never came");
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    drops_at_once(player);
+}
+
+#[test]
+fn an_open_waiting_for_a_piece_that_never_comes_ends_when_the_byte_source_is_dropped() {
+    let clip = media(H264);
+    let _turn = together();
+    let size = usize::try_from(std::fs::metadata(&clip).expect("the clip").len()).expect("small");
+    // The seeder's copy is bad in its first megabyte: those pieces never come, and the open waits for them.
+    let swarm = swarm(&clip, None, Some(0..(1 << 20).min(size)));
+    let source =
+        ByteSource::start(&TorrentFile::new(Arc::clone(&swarm.torrent), 0)).expect("a byte source");
+    let demuxer = source.demuxer();
+    let (done, opened) = std::sync::mpsc::channel();
+    let opening = std::thread::spawn(move || {
+        let result = demuxer.open("torrent:0").map(|_| ());
+        let _ = done.send(());
+        result
+    });
+    // A bounded check that nothing happens: the open is still waiting half a second later.
+    assert!(
+        opened.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the open didn't wait for the missing piece"
+    );
+    let dropped = Instant::now();
+    let demuxer = source.demuxer();
+    drop(source);
+    opened
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the open ends once the source is dropped");
+    let result = opening.join().expect("the opening thread");
+    eprintln!(
+        "open ended {:?} after the drop: {result:?}",
+        dropped.elapsed()
+    );
+    assert!(
+        matches!(&result, Err(lumina_video_core::media_backend::MediaError::Open(e)) if e.contains("torrent:0")),
+        "{result:?}"
+    );
+    // A provider outliving its source opens nothing.
+    assert!(demuxer.open("torrent:0").is_err());
+}
+
+/// Measurement, not a check: the loopback server against the byte source, both under lumina's player (gpui-video's
+/// `Player` only adds its own probe, which reads the same way for both), alternating, five runs each.
+#[test]
+#[ignore = "measurement: cargo test --release --features torrents --test torrent measure_loopback -- --ignored --nocapture"]
+fn measure_loopback_against_byte_source() {
+    let clip = media(H264);
+    let _turn = alone();
+    let target = Duration::from_secs(25);
+    for (label, upload) in [("unlimited", None), ("2 MiB/s", Some(2048 * KIB))] {
+        for run in 1..=5 {
+            // Each way goes first in turn.
+            for byte_source in [run % 2 == 0, run % 2 == 1] {
+                let swarm = swarm(&clip, upload, None);
+                let opened = Instant::now();
+                let mut player = core(&swarm, byte_source);
+                core_frame(&mut player.core, "the first frame", |_| true);
+                let first = opened.elapsed();
+                let here = swarm.downloaded();
+                player.core.seek(target);
+                let (landed, _) = core_frame(&mut player.core, "a frame from the target", |pts| {
+                    pts + Duration::from_millis(100) >= target
+                });
+                let way = if byte_source { "bytes" } else { "loopback" };
+                eprintln!(
+                    "MEASURED {way} {label} run {run}: first frame {first:?}; seek to 25 s with {here} bytes \
+                     here: frame after {landed:?}"
+                );
+            }
         }
     }
 }
