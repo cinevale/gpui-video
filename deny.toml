@@ -1,7 +1,7 @@
 # `cargo deny check`. Our code is GPL-3.0-only: allow only GPL-3.0-compatible licences that the tree actually uses.
 [graph]
 # Check the Mac and Windows dependencies too, with every feature on.
-targets = ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
 all-features = true
 
 [advisories]
