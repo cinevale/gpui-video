@@ -234,7 +234,12 @@ fn a_zero_copy_frame_outlives_its_player() {
     let after = draw(surface, 1920, 1080).expect("a GPU");
     assert_eq!(diff_stats(&before, &after, 1, 0).0, 0, "pixels changed");
     assert!(
-        before.iter().any(|&b| b > 32),
+        // Colour channels only: alpha is always 255, which made this check pass on a black frame.
+        before
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[..3].iter().any(|&c| c > 32)),
         "the frame drew black: the renderer didn't import it"
     );
 }
