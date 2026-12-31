@@ -17,9 +17,22 @@ use ffmpeg_next as ffmpeg;
 
 use crate::ff;
 
-/// How far past the playhead the recording reads, as mpv's demuxer cache would have read ahead: what's recorded
-/// when recording stops.
-const AHEAD: Duration = Duration::from_secs(10);
+/// How many packets of other tracks are kept while waiting for the first keyframe (seconds of sound and subtitles).
+const HELD: usize = 4_096;
+
+/// What a finished recording holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recorded {
+    /// The file, and how long it plays (from its first keyframe to its last packet).
+    Saved {
+        /// Where it is.
+        path: PathBuf,
+        /// How long it plays.
+        length: Duration,
+    },
+    /// Nothing was caught (it stopped before a video keyframe came): no file is left.
+    Nothing,
+}
 
 /// Why a recording couldn't start or finish.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -57,7 +70,7 @@ fn part_path(path: &Path) -> PathBuf {
 pub(crate) struct Recorder {
     stop: Arc<AtomicBool>,
     playhead: Arc<AtomicU64>,
-    thread: Option<JoinHandle<Result<(), String>>>,
+    thread: Option<JoinHandle<Result<Option<Duration>, String>>>,
     path: PathBuf,
 }
 
@@ -98,7 +111,7 @@ impl Recorder {
         })
     }
 
-    /// Where playback is: the recording reads up to `AHEAD` past it.
+    /// Where playback is: the recording writes up to it.
     pub(crate) fn playhead(&self, position: Duration) {
         self.playhead.store(micros(position), Ordering::Relaxed);
     }
@@ -108,25 +121,33 @@ impl Recorder {
         self.stop.store(true, Ordering::Release);
     }
 
-    /// Stops, finishes the file and renames it into place.
-    pub(crate) fn stop(mut self) -> Result<PathBuf, RecordError> {
-        self.finish()?;
-        Ok(self.path.clone())
+    /// Stops, finishes the file and renames it into place (or removes it when nothing was caught).
+    pub(crate) fn stop(mut self) -> Result<Recorded, RecordError> {
+        self.finish()
     }
 
-    fn finish(&mut self) -> Result<(), RecordError> {
+    fn finish(&mut self) -> Result<Recorded, RecordError> {
         self.stop.store(true, Ordering::Release);
         let Some(thread) = self.thread.take() else {
-            return Ok(());
+            return Ok(Recorded::Nothing);
         };
-        thread
+        let length = thread
             .join()
             .map_err(|_| RecordError::Write("the recording thread panicked".into()))?
             .map_err(RecordError::Write)?;
         let part = part_path(&self.path);
+        let Some(length) = length else {
+            // Ours, header only; a missing file is fine.
+            let _ = std::fs::remove_file(&part);
+            return Ok(Recorded::Nothing);
+        };
         std::fs::rename(&part, &self.path).map_err(|e| {
             let _ = std::fs::remove_file(&part);
             RecordError::Write(format!("rename: {e}"))
+        })?;
+        Ok(Recorded::Saved {
+            path: self.path.clone(),
+            length,
         })
     }
 }
@@ -142,8 +163,11 @@ fn micros(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
-/// The writer thread: copies every audio, video and subtitle packet from `from` into `part` until stopped or at
-/// the end, then writes the trailer and syncs the file.
+/// The writer thread: copies the audio, video and subtitle packets into `part` from the first video keyframe at or
+/// after `from` (every track shifted to start at zero), each once the playhead has passed it, until stopped or at
+/// the end; then writes the trailer and syncs the file. Returns the length written, or `None` when no keyframe came
+/// (nothing caught). A source that can't seek (a second connection to a live stream: no common clock with what
+/// plays) is recorded as it arrives, from its first keyframe.
 fn remux(
     location: &str,
     from: Duration,
@@ -151,18 +175,177 @@ fn remux(
     format: &str,
     stop: &Arc<AtomicBool>,
     playhead: &AtomicU64,
-) -> Result<(), String> {
+) -> Result<Option<Duration>, String> {
     ffmpeg::init().map_err(|e| e.to_string())?;
     // shortcut: a second open of the source, as for subtitles: lumina's demuxer doesn't hand out its packets, so
     // a network source is fetched again. Tee lumina's packets when it can.
     let interrupt = Arc::clone(stop);
-    let mut input =
-        ffmpeg::format::input_with_interrupt(location, move || interrupt.load(Ordering::Acquire))
-            .map_err(|e| format!("open: {e}"))?;
+    let mut input = match ffmpeg::format::input_with_interrupt(location, move || {
+        interrupt.load(Ordering::Acquire)
+    }) {
+        Ok(input) => input,
+        // Stopped while the source was opening: nothing was caught.
+        Err(_) if stop.load(Ordering::Acquire) => return Ok(None),
+        Err(e) => return Err(format!("open: {e}")),
+    };
     let mut output = ffmpeg::format::output_as(part, format).map_err(|e| format!("create: {e}"))?;
-    // Input stream index -> (output index, input time base); streams of other kinds (data, attachments) are left
-    // out, as muxers refuse many of them.
-    let mut map: Vec<Option<(usize, ffmpeg::Rational)>> = Vec::new();
+    let map = map_streams(&input, &mut output)?;
+    output.set_metadata(input.metadata().to_owned());
+    output
+        .write_header()
+        .map_err(|e| format!("header (a stream this container can't hold?): {e}"))?;
+    let origin = crate::subtitles::origin_ms(&input).max(0) * 1000;
+    let has_video = input
+        .streams()
+        .any(|s| s.parameters().medium() == ffmpeg::media::Type::Video);
+    // Seek to the keyframe before `from`, then skip to the one at or after it. A source that can't seek is
+    // recorded as it arrives.
+    let paced = if from.is_zero() {
+        true
+    } else {
+        let target = i64::try_from(from.as_micros()).unwrap_or(i64::MAX) + origin;
+        input.seek(target, ..target).is_ok()
+    };
+    let from_us = if paced {
+        i64::try_from(from.as_micros()).unwrap_or(i64::MAX)
+    } else {
+        0
+    };
+    // Where the written file starts (µs on the source's clock, after `origin`), once its first keyframe came; and
+    // where its last packet ends.
+    let mut start: Option<i64> = None;
+    let mut end = 0_i64;
+    // Other tracks' packets read before the keyframe (a muxer stores sound up to a second ahead of the picture):
+    // kept until it comes, then the ones from it on are written. At most HELD, the oldest dropped.
+    let mut held: std::collections::VecDeque<(i64, ffmpeg::Packet)> =
+        std::collections::VecDeque::new();
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let mut packet = ffmpeg::Packet::empty();
+        match packet.read(&mut input) {
+            Ok(()) => {}
+            Err(ffmpeg::Error::Eof) => break,
+            Err(_) if stop.load(Ordering::Acquire) => break,
+            Err(e) => return Err(format!("read: {e}")),
+        }
+        let Some(&Some((_, base))) = map.get(packet.stream()) else {
+            continue;
+        };
+        let Some(at) = packet
+            .dts()
+            .or(packet.pts())
+            .map(|t| ticks_to_micros(t, base).saturating_sub(origin))
+        else {
+            continue;
+        };
+        // Nothing past the playhead is written, so the file ends where recording stopped.
+        if paced && !wait_for_playhead(at, playhead, stop) {
+            break;
+        }
+        if let Some(start_at) = start {
+            // Other tracks' packets from before the file's start are left out.
+            if at >= start_at {
+                write_packet(&mut output, &map, packet, at, start_at, origin, &mut end)?;
+            }
+            continue;
+        }
+        let video = input
+            .stream(packet.stream())
+            .is_some_and(|s| s.parameters().medium() == ffmpeg::media::Type::Video);
+        // The first video keyframe at or after the press (any packet there for a file without video).
+        if at < from_us || (has_video && !(video && packet.is_key())) {
+            if !video && at >= from_us {
+                if held.len() == HELD {
+                    held.pop_front();
+                }
+                held.push_back((at, packet));
+            }
+            continue;
+        }
+        start = Some(at);
+        write_packet(&mut output, &map, packet, at, at, origin, &mut end)?;
+        for (held_at, held_packet) in held.drain(..) {
+            if held_at >= at {
+                write_packet(
+                    &mut output,
+                    &map,
+                    held_packet,
+                    held_at,
+                    at,
+                    origin,
+                    &mut end,
+                )?;
+            }
+        }
+    }
+    finish_file(output, part)?;
+    Ok(start.map(|start_at| {
+        Duration::from_micros(u64::try_from(end.saturating_sub(start_at)).unwrap_or(0))
+    }))
+}
+
+/// Writes `packet` (at `at` µs) shifted so the file starts at `start_at`; moves `end` to where it ends.
+fn write_packet(
+    output: &mut ffmpeg::format::context::Output,
+    map: &StreamMap,
+    mut packet: ffmpeg::Packet,
+    at: i64,
+    start_at: i64,
+    origin: i64,
+    end: &mut i64,
+) -> Result<(), String> {
+    let Some(&Some((index, base))) = map.get(packet.stream()) else {
+        return Ok(());
+    };
+    let duration_us = ticks_to_micros(packet.duration(), base).max(0);
+    *end = (*end).max(at.saturating_add(duration_us));
+    // Every track shifted so the file starts at zero.
+    let shift = micros_to_ticks(start_at.saturating_add(origin), base);
+    packet.set_pts(packet.pts().map(|t| t.saturating_sub(shift)));
+    packet.set_dts(packet.dts().map(|t| t.saturating_sub(shift)));
+    packet.rescale_ts(
+        base,
+        output
+            .stream(index)
+            .map_or(base, |stream| stream.time_base()),
+    );
+    packet.set_stream(index);
+    packet.set_position(-1);
+    packet
+        .write_interleaved(output)
+        .map_err(|e| format!("write: {e}"))
+}
+
+/// Ends the file: the trailer, then synced, so a crash after the rename leaves a whole file.
+fn finish_file(mut output: ffmpeg::format::context::Output, part: &Path) -> Result<(), String> {
+    output
+        .write_trailer()
+        .map_err(|e| format!("trailer: {e}"))?;
+    drop(output);
+    std::fs::File::open(part)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| format!("sync: {e}"))
+}
+
+fn micros_to_ticks(us: i64, base: ffmpeg::Rational) -> i64 {
+    let (num, den) = (i128::from(base.numerator()), i128::from(base.denominator()));
+    if num == 0 {
+        return 0;
+    }
+    i64::try_from(i128::from(us) * den / (num * 1_000_000)).unwrap_or(i64::MAX)
+}
+
+/// Adds an output stream for each audio, video and subtitle stream of `input`: input stream index -> (output index,
+/// input time base). Streams of other kinds (data, attachments) are left out, as muxers refuse many of them.
+type StreamMap = Vec<Option<(usize, ffmpeg::Rational)>>;
+
+fn map_streams(
+    input: &ffmpeg::format::context::Input,
+    output: &mut ffmpeg::format::context::Output,
+) -> Result<StreamMap, String> {
+    let mut map: StreamMap = Vec::new();
     for stream in input.streams() {
         let medium = stream.parameters().medium();
         if !matches!(
@@ -179,65 +362,18 @@ fn remux(
         ff::clear_codec_tag(&mut out);
         map.push(Some((out.index(), stream.time_base())));
     }
-    output.set_metadata(input.metadata().to_owned());
-    output
-        .write_header()
-        .map_err(|e| format!("header (a stream this container can't hold?): {e}"))?;
-    let origin = crate::subtitles::origin_ms(&input).max(0) * 1000;
-    if !from.is_zero() {
-        let target = i64::try_from(from.as_micros()).unwrap_or(i64::MAX) + origin;
-        // A source that can't seek is recorded from where it is.
-        let _ = input.seek(target, ..target);
-    }
-    loop {
+    Ok(map)
+}
+
+/// Waits until the playhead passes `at` (µs), or recording stops (seen within 50 ms); false when it stopped.
+fn wait_for_playhead(at: i64, playhead: &AtomicU64, stop: &AtomicBool) -> bool {
+    while at > i64::try_from(playhead.load(Ordering::Relaxed)).unwrap_or(i64::MAX) {
         if stop.load(Ordering::Acquire) {
-            break;
+            return false;
         }
-        let mut packet = ffmpeg::Packet::empty();
-        match packet.read(&mut input) {
-            Ok(()) => {}
-            Err(ffmpeg::Error::Eof) => break,
-            Err(_) if stop.load(Ordering::Acquire) => break,
-            Err(e) => return Err(format!("read: {e}")),
-        }
-        let Some(&Some((index, base))) = map.get(packet.stream()) else {
-            continue;
-        };
-        let at = packet
-            .dts()
-            .or(packet.pts())
-            .map(|t| ticks_to_micros(t, base).saturating_sub(origin));
-        packet.rescale_ts(
-            base,
-            output
-                .stream(index)
-                .map_or(base, |stream| stream.time_base()),
-        );
-        packet.set_stream(index);
-        packet.set_position(-1);
-        packet
-            .write_interleaved(&mut output)
-            .map_err(|e| format!("write: {e}"))?;
-        // Up to AHEAD past the playhead; then wait for playback to move on (or for stop, seen within 50 ms).
-        if let Some(at) = at.and_then(|at| u64::try_from(at).ok()) {
-            while at
-                > playhead
-                    .load(Ordering::Relaxed)
-                    .saturating_add(micros(AHEAD))
-                && !stop.load(Ordering::Acquire)
-            {
-                std::thread::park_timeout(Duration::from_millis(50));
-            }
-        }
+        std::thread::park_timeout(Duration::from_millis(50));
     }
-    output
-        .write_trailer()
-        .map_err(|e| format!("trailer: {e}"))?;
-    drop(output);
-    // On disk before it's renamed into place: a crash after the rename leaves a whole file.
-    std::fs::File::open(part)
-        .and_then(|file| file.sync_all())
-        .map_err(|e| format!("sync: {e}"))
+    !stop.load(Ordering::Acquire)
 }
 
 fn ticks_to_micros(ticks: i64, base: ffmpeg::Rational) -> i64 {
@@ -254,11 +390,12 @@ fn ticks_to_micros(ticks: i64, base: ffmpeg::Rational) -> i64 {
 pub struct RecordingFinish(pub(crate) Recorder);
 
 impl RecordingFinish {
-    /// Waits for the file to be finished and in place; returns where it is.
+    /// Waits for the file to be finished and in place; returns where it is and how long it plays, or that nothing
+    /// was caught (no file then).
     ///
     /// # Errors
     /// [`RecordError::Write`] if writing failed; nothing is left behind then.
-    pub fn wait(self) -> Result<PathBuf, RecordError> {
+    pub fn wait(self) -> Result<Recorded, RecordError> {
         self.0.stop()
     }
 }

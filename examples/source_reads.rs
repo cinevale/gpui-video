@@ -92,8 +92,10 @@ fn main() {
         std::thread::sleep(Duration::from_millis(4));
     }
     let recorded = match player.stop_recording() {
-        Ok(Some(path)) => std::fs::metadata(&path).map_or(0, |m| m.len()),
-        Ok(None) => 0,
+        Ok(Some(gpui_video::Recorded::Saved { path, .. })) => {
+            std::fs::metadata(&path).map_or(0, |m| m.len())
+        }
+        Ok(Some(gpui_video::Recorded::Nothing) | None) => 0,
         Err(e) => {
             eprintln!("record: {e}");
             0

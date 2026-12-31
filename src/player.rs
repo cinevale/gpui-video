@@ -759,12 +759,12 @@ impl Player {
         })
     }
 
-    /// Stops recording and finishes the file; returns its path, or `None` if nothing was recording. Blocks while
-    /// the file is finished (trailer, sync, rename): short, but call it off the UI thread for a slow disk.
+    /// Stops recording and finishes the file; returns what was recorded, or `None` if nothing was recording.
+    /// Blocks while the file is finished (trailer, sync, rename): use [`Player::take_recording`] on a UI thread.
     ///
     /// # Errors
     /// [`PlayerError::Record`] if the recording failed; the partial file was removed.
-    pub fn stop_recording(&mut self) -> Result<Option<PathBuf>, PlayerError> {
+    pub fn stop_recording(&mut self) -> Result<Option<crate::record::Recorded>, PlayerError> {
         Ok(self.recording.take().map(Recorder::stop).transpose()?)
     }
 

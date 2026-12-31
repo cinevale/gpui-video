@@ -471,7 +471,10 @@ fn subtitles_and_recording_read_the_torrent_too() {
         p.position() > from + Duration::from_secs(2)
     });
     let saved = player.stop_recording().expect("recording finishes");
-    assert_eq!(saved.as_deref(), Some(out.as_path()));
+    assert!(
+        matches!(&saved, Some(gpui_video::Recorded::Saved { path, .. }) if *path == out),
+        "{saved:?}"
+    );
     let length = common::ffprobe_duration(&out);
     assert!(
         length.is_none_or(|l| l > Duration::from_secs(1)),
