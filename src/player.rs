@@ -15,6 +15,9 @@ use lumina_video_core::colour::ColourInfo;
 use lumina_video_core::ffmpeg_media::{self, FfmpegDemuxerProvider};
 
 use crate::network::{Failure, FailureKind, NetworkOptions};
+
+/// The highest volume: twice the source's own level (lumina's, as VLC allows).
+pub const MAX_VOLUME: u32 = lumina_video_core::audio::MAX_VOLUME;
 #[cfg(feature = "hwdec")]
 use lumina_video_core::media_backend::default_providers;
 use lumina_video_core::media_backend::{DemuxerProvider as _, MediaProviders, StreamKind};
@@ -683,12 +686,13 @@ impl Player {
         self.core.speed()
     }
 
-    /// Sets the volume, 0 to 100 (higher values are taken as 100).
+    /// Sets the volume, 0 to [`MAX_VOLUME`] (higher values are taken as the most): 100 is the source's own level,
+    /// above it the sound is amplified (as VLC's volume goes to 200 %), limited to full scale.
     pub fn set_volume(&mut self, volume: u32) {
-        self.core.set_volume(volume.min(100));
+        self.core.set_volume(volume.min(MAX_VOLUME));
     }
 
-    /// The volume, 0 to 100.
+    /// The volume, 0 to [`MAX_VOLUME`].
     #[must_use]
     pub fn volume(&self) -> u32 {
         self.core.audio_handle().volume()

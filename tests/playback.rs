@@ -558,3 +558,14 @@ fn a_seek_after_the_decoder_reached_the_end_plays_again() {
     assert_eq!(frames[0].pts, Duration::from_secs(5));
     assert_eq!(player.state(), State::Playing);
 }
+
+/// Volume goes above full, as VLC's does, up to `MAX_VOLUME`.
+#[test]
+fn volume_goes_above_full_up_to_the_most() {
+    let mut player = open_muted(H264);
+    player.set_volume(150);
+    assert_eq!(player.volume(), 150);
+    player.set_volume(10_000);
+    assert_eq!(player.volume(), gpui_video::MAX_VOLUME);
+    assert_eq!(gpui_video::MAX_VOLUME, 200);
+}
