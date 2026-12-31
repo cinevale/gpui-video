@@ -470,3 +470,47 @@ fn a_subtitle_delay_shows_the_cues_later_or_earlier() {
     drop(player);
     std::fs::remove_dir_all(&dir).expect("clean up");
 }
+
+#[test]
+fn a_larger_text_size_draws_the_text_larger_at_once() {
+    let dir = scratch("size");
+    let srt = dir.join("one.srt");
+    std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:09,000\nA line of text\n\n").expect("write");
+    let mut player = open(&media(common::H264));
+    poll_until(&mut player, OPEN, "opened", |p, _| p.duration().is_some());
+    player.add_subtitle(&srt).expect("a subtitle file");
+    player.seek(secs(3.0));
+    let mut drawn = |player: &mut Player| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            player.poll().expect("frames convert");
+            if let Some(image) = player.subtitle(DISPLAY) {
+                return colour_and_height(&image, [255, 255, 255]).0;
+            }
+            assert!(std::time::Instant::now() < deadline, "no subtitle drawn");
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    };
+    let normal = drawn(&mut player);
+    player.set_subtitle_scale(2.0);
+    // Paused at the same time: drawn again at the new size, not the cached image.
+    let double = drawn(&mut player);
+    #[allow(clippy::cast_precision_loss, reason = "pixel counts")]
+    let ratio = double as f64 / normal.max(1) as f64;
+    assert!(
+        (2.5..6.0).contains(&ratio),
+        "twice the size, about four times the pixels: {normal} → {double}"
+    );
+    player.set_subtitle_scale(f64::NAN);
+    assert!(
+        (player.subtitle_scale() - 2.0).abs() < f64::EPSILON,
+        "not a number is ignored"
+    );
+    player.set_subtitle_scale(100.0);
+    assert!(
+        (player.subtitle_scale() - 4.0).abs() < f64::EPSILON,
+        "capped"
+    );
+    drop(player);
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}

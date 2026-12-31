@@ -48,6 +48,7 @@ unsafe extern "C" {
     fn ass_set_frame_size(renderer: *mut AssRenderer, w: c_int, h: c_int);
     fn ass_set_storage_size(renderer: *mut AssRenderer, w: c_int, h: c_int);
     fn ass_set_pixel_aspect(renderer: *mut AssRenderer, par: f64);
+    fn ass_set_font_scale(renderer: *mut AssRenderer, font_scale: f64);
     fn ass_set_fonts(
         renderer: *mut AssRenderer,
         default_font: *const c_char,
@@ -86,6 +87,7 @@ pub struct Ass {
     library: NonNull<AssLibrary>,
     renderer: NonNull<AssRenderer>,
     track: NonNull<AssTrack>,
+    font_scale: f64,
 }
 
 // SAFETY: libass objects aren't tied to the thread that made them; `Ass` owns these three exclusively and every
@@ -134,6 +136,7 @@ impl Ass {
             library,
             renderer,
             track,
+            font_scale: 1.0,
         })
     }
 
@@ -153,6 +156,19 @@ impl Ass {
                 duration_ms,
             );
         }
+    }
+
+    /// How much larger (or smaller) the text is drawn than the track styles it: 1 as written.
+    #[must_use]
+    pub fn font_scale(&self) -> f64 {
+        self.font_scale
+    }
+
+    /// Draws the text `scale` times its styled size (VLC's text size); the next render draws it so.
+    pub fn set_font_scale(&mut self, scale: f64) {
+        self.font_scale = scale;
+        // SAFETY: the renderer is live and ours (`&mut self`); libass copies the number.
+        unsafe { ass_set_font_scale(self.renderer.as_ptr(), scale) };
     }
 
     /// Draws what shows at `now_ms` for a picture shown at `frame` pixels from a video stored at `storage`

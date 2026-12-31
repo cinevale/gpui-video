@@ -181,6 +181,8 @@ pub(crate) struct Subtitles {
     error: Option<SubtitleError>,
     /// How the source is opened again for an embedded track (its headers, checked TLS).
     pub(crate) network: crate::network::NetworkOptions,
+    /// Text subtitles' size, times their styled size.
+    pub(crate) text_scale: f64,
 }
 
 impl Subtitles {
@@ -191,6 +193,7 @@ impl Subtitles {
             active: None,
             error: None,
             network: crate::network::NetworkOptions::default(),
+            text_scale: 1.0,
         }
     }
 
@@ -303,6 +306,14 @@ impl Subtitles {
         let active = self.active.as_mut()?;
         if let Err(e) = active.take_cues(position) {
             self.error = Some(e);
+        }
+        // A text track's renderer (new, or the size changed) draws at the size asked for; what it drew before is
+        // stale.
+        if let Some(ass) = active.ass.as_mut()
+            && (ass.font_scale() - self.text_scale).abs() > f64::EPSILON
+        {
+            ass.set_font_scale(self.text_scale);
+            active.drawn = None;
         }
         active.image(position, display, video)
     }

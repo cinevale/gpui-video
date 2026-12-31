@@ -961,6 +961,20 @@ impl Player {
         self.subtitle_delay = delay_ms.clamp(-MAX_SUBTITLE_DELAY_MS, MAX_SUBTITLE_DELAY_MS);
     }
 
+    /// Draws text subtitles `scale` times their styled size (VLC's text size), from a quarter to four times; bitmap
+    /// subtitles keep theirs.
+    pub fn set_subtitle_scale(&mut self, scale: f64) {
+        if scale.is_finite() {
+            self.subtitles.text_scale = scale.clamp(0.25, 4.0);
+        }
+    }
+
+    /// The text subtitles' size, times their styled size.
+    #[must_use]
+    pub fn subtitle_scale(&self) -> f64 {
+        self.subtitles.text_scale
+    }
+
     /// The subtitle delay, in milliseconds.
     #[must_use]
     pub fn subtitle_delay(&self) -> i64 {
