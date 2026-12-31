@@ -29,15 +29,29 @@ ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", 
 # Torrents played while they download (feature `torrents`): our librqbit fork, pinned by exact rev (AGENTS.md
 # section 3); its seekable file stream fetches the pieces at the read position first.
 librqbit = { git = "https://github.com/cinevale/rqbit", rev = "d1d661246019da5a3952ccac7c692f319b7e95da", optional = true, default-features = false, features = ["rust-tls"] }
-# The loopback server that hands a torrent file to lumina (src/torrent.rs) runs on tokio, which librqbit already
-# builds on (same 1.x; MIT); librqbit's stream is a tokio AsyncRead + AsyncSeek.
-tokio = { version = "1", optional = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
-# The stream URL's secret token, from the OS's random source. Already built through librqbit and gpui; MIT/Apache-2.0.
-getrandom = { version = "0.3", optional = true }
+# The loopback server that hands a torrent file or a cached network source to lumina and our readers
+# (src/loopback.rs) runs on tokio, which lumina and librqbit already build on (same 1.x; MIT); librqbit's stream is
+# a tokio AsyncRead + AsyncSeek.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+# The loopback URL's secret token, from the OS's random source. Already built through gpui; MIT/Apache-2.0.
+getrandom = "0.3"
+# The network source cache (src/source_cache.rs) fetches ranges over HTTP/1.1 + rustls with the system's roots: the
+# client lumina already builds (network.rs), same locked versions, so no new crate. std has no HTTP or TLS, and
+# ffmpeg-next exposes no byte reader over FFmpeg's HTTP. Each is MIT or Apache-2.0 (rustls also ISC), pure Rust but ring.
+# HTTP/1.1 requests and response bodies.
+hyper = { version = "1", features = ["client", "http1"] }
+# A pooled hyper client on tokio (connections reused between block fetches).
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+# https sources: hyper over rustls with the OS's root certificates.
+hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "ring", "http1"] }
+# Reading a response body frame by frame.
+http-body-util = "0.1"
+# Naming ring as the TLS provider, as lumina does (with aws-lc-rs also built, rustls can't pick one itself).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [features]
 default = []
-torrents = ["dep:librqbit", "dep:tokio", "dep:getrandom"]
+torrents = ["dep:librqbit"]
 # Hardware decoding: lumina's hwmedia provider (our cinevale/hwmedia fork at the rev lumina pins, MIT/Apache-2.0, pure Rust; it loads
 # the drivers' libraries, libva or NVIDIA's, at run time) tries NVDEC, then VA-API, then V4L2 on Linux, with frames
 # copied to CPU memory. Streams it can't take (other codecs, 10-bit before VA-API Main 10, no device) decode in software as before.

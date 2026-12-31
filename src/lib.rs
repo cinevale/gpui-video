@@ -13,8 +13,11 @@ pub mod convert;
 mod dmabuf;
 pub mod element;
 mod ff;
+mod loopback;
 pub mod player;
 mod record;
+#[doc(hidden)]
+pub mod source_cache;
 pub mod subtitles;
 #[cfg(feature = "torrents")]
 pub mod torrent;

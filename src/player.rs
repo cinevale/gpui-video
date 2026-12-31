@@ -116,12 +116,14 @@ pub enum State {
 /// Threads: lumina's init, decode and audio threads belong to `core`, whose `Drop` stops and joins them; the
 /// probe thread belongs to `probe` and is cancelled and joined in our `Drop`; the subtitle reader belongs to
 /// `subtitles` (stopped and joined when it's dropped), a recording's writer to `recording` (finished and joined
-/// when it stops or is dropped), a torrent's loopback server to `server` (stopped first in our `Drop`, so every
-/// reader waiting on it returns).
+/// when it stops or is dropped), a torrent's loopback server to `server` and a network source's cache to `cache`
+/// (stopped first in our `Drop`, so every reader waiting on them returns).
 pub struct Player {
     core: CorePlayer,
     // The URL lumina plays, for our own second opens (subtitles).
     url: String,
+    // Network sources: what `url` points at, so every reader shares one download. Dropped first in our `Drop`.
+    cache: Option<crate::source_cache::SourceCache>,
     #[cfg(feature = "torrents")]
     server: Option<crate::torrent::Server>,
     // What lumina's demuxers read a torrent from; dropped first in our `Drop`, ending reads waiting for pieces.
@@ -260,6 +262,8 @@ impl Player {
             return Err(PlayerError::InvalidRange);
         }
         let url = source_url(source)?;
+        let cache = crate::source_cache::SourceCache::for_source(source);
+        let url = cache.as_ref().map_or(url, |cache| cache.url().to_owned());
         #[cfg(feature = "torrents")]
         let mut providers = providers;
         #[cfg(feature = "torrents")]
@@ -299,6 +303,7 @@ impl Player {
         Ok(Self {
             core,
             url,
+            cache,
             #[cfg(feature = "torrents")]
             server,
             #[cfg(feature = "torrents")]
@@ -767,8 +772,9 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        // First: readers blocked on a piece that isn't there (lumina's, the probe's) get an error now, so the
-        // joins below don't wait out FFmpeg's 15 s read timeout.
+        // First: readers blocked on a piece or upstream bytes that aren't there (lumina's, the probe's) get an error
+        // now, so the joins below don't wait out FFmpeg's 15 s read timeout.
+        drop(self.cache.take());
         #[cfg(feature = "torrents")]
         drop((self.bytes.take(), self.server.take()));
         self.probe_cancel.store(true, Ordering::Release);
