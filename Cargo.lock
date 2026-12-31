@@ -3713,7 +3713,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 [[package]]
 name = "lumina-video-core"
 version = "0.2.2"
-source = "git+https://github.com/cinevale/lumina-video?rev=a215cf9924d42524a97ae69627d62ee8b6444392#a215cf9924d42524a97ae69627d62ee8b6444392"
+source = "git+https://github.com/cinevale/lumina-video?rev=4ef380f9b4d62706ecbfc93c81aa20426c0ef896#4ef380f9b4d62706ecbfc93c81aa20426c0ef896"
 dependencies = [
  "android-activity",
  "ash",
