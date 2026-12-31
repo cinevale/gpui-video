@@ -26,7 +26,9 @@ pub use element::VideoView;
 pub use network::{Failure, FailureKind, NetworkOptions};
 #[cfg(feature = "hwdec")]
 pub use player::Decoding;
-pub use player::{DecodePath, DecodePathInfo, MAX_VOLUME, Player, PlayerError, Source, State};
+pub use player::{
+    CacheState, DecodePath, DecodePathInfo, MAX_VOLUME, Player, PlayerError, Source, State,
+};
 pub use record::{RecordError, Recorded, RecordingFinish};
 pub use subtitles::{SubtitleError, SubtitleImage, SubtitleTrack};
 pub use thumbnail::{ThumbnailError, save_thumbnail};

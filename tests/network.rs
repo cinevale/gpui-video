@@ -208,8 +208,8 @@ fn https_server(dir: &Path, files: Vec<(String, Vec<u8>)>) -> Option<u16> {
 }
 
 fn open(url: String, network: NetworkOptions) -> Player {
-    let mut player =
-        Player::open_network(&Source::Url(url), None, None, network).expect("valid source");
+    let mut player = Player::open_network(&Source::Url(url), None, None, network, Duration::ZERO)
+        .expect("valid source");
     player.set_muted(true);
     player
 }
@@ -330,6 +330,60 @@ fn a_remote_playlist_cant_reach_local_files_and_a_missing_file_is_a_network_fail
         Some(FailureKind::Network),
         "{:?}",
         missing.failure()
+    );
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
+#[test]
+fn a_network_source_is_fetched_once_for_picture_sound_and_probe_and_cached() {
+    let dir = scratch("cache");
+    let Some(clip) = clip(&dir) else {
+        eprintln!("SKIPPED: no test clip");
+        return;
+    };
+    let (port, seen) = http_server(vec![(
+        "clip.ts".into(),
+        std::fs::read(&clip).expect("clip"),
+    )]);
+    let mut player = open(
+        format!("http://127.0.0.1:{port}/clip.ts"),
+        NetworkOptions::default(),
+    );
+    player.play();
+    poll_until(&mut player, OPEN, "the end", |p, _| {
+        p.state() == State::Ended
+    });
+    let state = player.cache_state().expect("a network source is cached");
+    assert!(state.ended, "{state:?}");
+    assert!(
+        state.back > Duration::from_secs(1),
+        "what played is kept behind: {state:?}"
+    );
+    let gets = |seen: &Mutex<Vec<Vec<String>>>| {
+        seen.lock()
+            .expect("lock")
+            .iter()
+            .filter(|head| head.first().is_some_and(|l| l.starts_with("GET /clip.ts")))
+            .count()
+    };
+    let cached = gets(&seen);
+    // What one open of the source costs (FFmpeg reconnects to read the start again after probing it), from a
+    // second server so the counts don't mix.
+    let (once_port, once_seen) = http_server(vec![(
+        "clip.ts".into(),
+        std::fs::read(&clip).expect("clip"),
+    )]);
+    let provider = lumina_video_core::ffmpeg_media::FfmpegDemuxerProvider::default();
+    let mut once = lumina_video_core::media_backend::DemuxerProvider::open(
+        &provider,
+        &format!("http://127.0.0.1:{once_port}/clip.ts"),
+    )
+    .expect("one open");
+    while once.read().expect("reads").is_some() {}
+    let one_open = gets(&once_seen);
+    assert_eq!(
+        cached, one_open,
+        "picture, sound and probe fetch the source as one open does"
     );
     std::fs::remove_dir_all(&dir).expect("clean up");
 }

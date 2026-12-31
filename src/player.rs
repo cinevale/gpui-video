@@ -12,15 +12,17 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lumina_video_core::colour::ColourInfo;
-use lumina_video_core::ffmpeg_media::{self, FfmpegDemuxerProvider};
+use lumina_video_core::ffmpeg_media;
 
 use crate::network::{Failure, FailureKind, NetworkOptions};
 
 /// The highest volume: twice the source's own level (lumina's, as VLC allows).
 pub const MAX_VOLUME: u32 = lumina_video_core::audio::MAX_VOLUME;
+pub use lumina_video_core::demux_cache::CacheState;
+use lumina_video_core::demux_cache::{CacheHandle, CacheSettings};
 #[cfg(feature = "hwdec")]
 use lumina_video_core::media_backend::default_providers;
-use lumina_video_core::media_backend::{DemuxerProvider as _, MediaProviders, StreamKind};
+use lumina_video_core::media_backend::{DemuxerProvider, MediaProviders, StreamKind};
 use lumina_video_core::player::CorePlayer;
 use lumina_video_core::video::{VideoFrame as LuminaFrame, VideoState};
 
@@ -171,6 +173,14 @@ pub struct Player {
     // in Drop, a few seconds at most), the player still says it's opening.
     failure: Option<Failure>,
     failure_check: Option<JoinHandle<Option<String>>>,
+    // The demuxer provider lumina reads the source through (the cache for a network source), kept to reopen on
+    // the same cache, and the cache's state.
+    #[cfg_attr(
+        not(feature = "hwdec"),
+        allow(dead_code, reason = "reopened on only when switching to CPU frames")
+    )]
+    demuxer: Arc<dyn DemuxerProvider>,
+    cache: CacheHandle,
 }
 
 impl Player {
@@ -186,7 +196,13 @@ impl Player {
         start: Option<Duration>,
         end: Option<Duration>,
     ) -> Result<Self, PlayerError> {
-        Self::open_network(source, start, end, NetworkOptions::default())
+        Self::open_network(
+            source,
+            start,
+            end,
+            NetworkOptions::default(),
+            Duration::ZERO,
+        )
     }
 
     /// As [`Player::open`], opening a network source with `network`: its headers, and whether its TLS certificate is
@@ -194,11 +210,16 @@ impl Player {
     ///
     /// # Errors
     /// As [`Player::open`].
+    ///
+    /// A network source is cached (read ahead, a minute kept behind to go back into, fetched once for every demuxer:
+    /// [`Player::cache_state`]); with a `cushion`, playback waits until that much is cached ahead, at the start and
+    /// whenever it ran dry (a live stream played some seconds behind its edge).
     pub fn open_network(
         source: &Source,
         start: Option<Duration>,
         end: Option<Duration>,
         network: NetworkOptions,
+        cushion: Duration,
     ) -> Result<Self, PlayerError> {
         Self::open_providers(
             source,
@@ -208,6 +229,7 @@ impl Player {
             #[cfg(feature = "hwdec")]
             Decoding::Software,
             network,
+            cushion,
         )
     }
 
@@ -224,7 +246,14 @@ impl Player {
         end: Option<Duration>,
         decoding: Decoding,
     ) -> Result<Self, PlayerError> {
-        Self::open_with_network(source, start, end, decoding, NetworkOptions::default())
+        Self::open_with_network(
+            source,
+            start,
+            end,
+            decoding,
+            NetworkOptions::default(),
+            Duration::ZERO,
+        )
     }
 
     /// As [`Player::open_with`], opening a network source with `network` (see [`Player::open_network`]).
@@ -238,13 +267,14 @@ impl Player {
         end: Option<Duration>,
         decoding: Decoding,
         network: NetworkOptions,
+        cushion: Duration,
     ) -> Result<Self, PlayerError> {
         let providers = match decoding {
             Decoding::Software => ffmpeg_media::providers(),
             Decoding::Hardware => default_providers().unwrap_or_else(ffmpeg_media::providers),
             Decoding::HardwareZeroCopy => zero_copy_providers(),
         };
-        Self::open_providers(source, start, end, providers, decoding, network)
+        Self::open_providers(source, start, end, providers, decoding, network, cushion)
     }
 
     /// How this player decodes, as opened or after [`Player::use_cpu_frames`].
@@ -267,7 +297,8 @@ impl Player {
         let playing = self.pending_play || self.state() == State::Playing;
         let (speed, volume, muted) = (self.speed(), self.volume(), self.muted());
         let mut providers = default_providers().unwrap_or_else(ffmpeg_media::providers);
-        providers.demuxer = Arc::new(FfmpegDemuxerProvider::with_network(self.network.clone()));
+        // The same cache: nothing is fetched again.
+        providers.demuxer = Arc::clone(&self.demuxer);
         #[cfg(feature = "torrents")]
         let providers = {
             let mut providers = providers;
@@ -298,6 +329,7 @@ impl Player {
         providers: MediaProviders,
         #[cfg(feature = "hwdec")] decoding: Decoding,
         network: NetworkOptions,
+        cushion: Duration,
     ) -> Result<Self, PlayerError> {
         if let (Some(s), Some(e)) = (start, end)
             && e <= s
@@ -306,8 +338,18 @@ impl Player {
         }
         let url = source_url(source)?;
         let mut providers = providers;
-        // The source's own demuxer opens it with the network options; a torrent's replaces it below.
-        providers.demuxer = Arc::new(FfmpegDemuxerProvider::with_network(network.clone()));
+        // A network source is cached for every demuxer (lumina's G2 cache), opened with the network options; a
+        // file is opened directly; a torrent's byte source replaces it below.
+        let caching = ffmpeg_media::caching_provider(
+            network.clone(),
+            CacheSettings {
+                cushion,
+                ..CacheSettings::default()
+            },
+        );
+        let cache = caching.handle();
+        let demuxer: Arc<dyn DemuxerProvider> = Arc::new(caching);
+        providers.demuxer = Arc::clone(&demuxer);
         #[cfg(feature = "torrents")]
         let (server, bytes, url) = match source {
             Source::Torrent(file) => {
@@ -326,7 +368,7 @@ impl Player {
         core.init_decoder();
         let probe_cancel = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&probe_cancel);
-        let probe_network = network.clone();
+        let probe_demuxer = Arc::clone(&demuxer);
         let (probe_url, file) = (
             url.clone(),
             if let Source::Path(path) = source {
@@ -341,7 +383,7 @@ impl Player {
         // (player.rs:230) leaves audio_thread None (:263), which play/pause/seek/tracks/speed drive (:593-1017).
         let probe = std::thread::Builder::new()
             .name("gpui-video probe".into())
-            .spawn(move || probe(&probe_url, file.as_deref(), &probe_network, cancel))
+            .spawn(move || probe(&probe_url, file.as_deref(), &*probe_demuxer, cancel))
             .ok();
         Ok(Self {
             core,
@@ -376,6 +418,8 @@ impl Player {
             network,
             failure: None,
             failure_check: None,
+            demuxer,
+            cache,
         })
     }
 
@@ -479,6 +523,13 @@ impl Player {
         let frame = VideoFrame::from_lumina(frame, colour)?;
         self.last_frame = Some(frame.clone());
         Ok(Some(frame))
+    }
+
+    /// How much of a network source is cached behind and ahead of playback (`None` for a file or a torrent, or
+    /// before it's open): how far back a live stream can go, and its cushion.
+    #[must_use]
+    pub fn cache_state(&self) -> Option<CacheState> {
+        self.cache.state()
     }
 
     /// Why the source failed, once it has ([`State::Failed`]).
@@ -1013,13 +1064,12 @@ fn follows_audio_clock(has_sound: Option<bool>, audio_available: bool) -> bool {
 fn probe(
     url: &str,
     file: Option<&Path>,
-    network: &NetworkOptions,
+    provider: &dyn DemuxerProvider,
     cancel: Arc<AtomicBool>,
 ) -> Probe {
     let beside = file.map_or_else(Vec::new, crate::subtitles::beside);
-    let Ok(demuxer) =
-        FfmpegDemuxerProvider::with_network(network.clone()).open_cancellable(url, cancel)
-    else {
+    // Through the player's cache: a network source isn't fetched again for it.
+    let Ok(demuxer) = provider.open_cancellable(url, cancel) else {
         return Probe {
             beside,
             ..Probe::default()
