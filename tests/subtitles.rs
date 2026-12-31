@@ -419,3 +419,54 @@ fn bitmap_subtitles_show_as_pictures_in_their_times() {
     }
     std::fs::remove_dir_all(&dir).expect("clean up");
 }
+
+#[test]
+fn a_subtitle_delay_shows_the_cues_later_or_earlier() {
+    let dir = scratch("delay");
+    let srt = dir.join("one.srt");
+    std::fs::write(&srt, "1\n00:00:03,000 --> 00:00:04,000\nA line\n\n").expect("write");
+    let mut player = open(&media(common::H264));
+    poll_until(&mut player, OPEN, "opened", |p, _| p.duration().is_some());
+    player.add_subtitle(&srt).expect("a subtitle file");
+    // At `at` with `delay_ms`: whether the line shows, waiting (on state) for the reader thread's cues.
+    let shown_at = |player: &mut Player, at: f64, delay_ms: i64, wait: Duration| {
+        player.set_subtitle_delay(delay_ms);
+        player.seek(secs(at));
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            player.poll().expect("frames convert");
+            if player.subtitle(DISPLAY).is_some() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    };
+    let loaded = Duration::from_secs(5);
+    assert!(shown_at(&mut player, 3.5, 0, loaded), "in its time");
+    // The cues are read now: what doesn't show at once won't.
+    let now = Duration::ZERO;
+    assert!(!shown_at(&mut player, 2.0, 0, now), "not yet");
+    assert!(
+        shown_at(&mut player, 2.0, -1500, loaded),
+        "1.5 s earlier: shows at 2 s"
+    );
+    assert!(
+        !shown_at(&mut player, 3.5, 1000, now),
+        "1 s later: not yet at 3.5 s"
+    );
+    assert!(
+        shown_at(&mut player, 4.5, 1000, loaded),
+        "1 s later: shows at 4.5 s"
+    );
+    player.set_subtitle_delay(i64::MAX);
+    assert_eq!(
+        player.subtitle_delay(),
+        gpui_video::MAX_SUBTITLE_DELAY_MS,
+        "capped"
+    );
+    drop(player);
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}

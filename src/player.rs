@@ -158,6 +158,8 @@ pub struct Player {
     // Stepping a frame: playing muted until the next frame is handed out, then paused; holds whether the sound was
     // muted before, put back when the step ends (or play, pause or mute cut it short).
     stepping: Option<bool>,
+    // How much later (positive) or earlier subtitles show than their times, in milliseconds.
+    subtitle_delay: i64,
     ended: bool,
     // Our presentation clock for sources without sound (when, at which pts and at which speed it started), and a
     // frame lumina handed out before it was due on it. Restarted by play, pause, seek and speed changes.
@@ -413,6 +415,7 @@ impl Player {
             decoding,
             shown: None,
             stepping: None,
+            subtitle_delay: 0,
             ended: false,
             clock: None,
             has_sound: None,
@@ -948,7 +951,20 @@ impl Player {
             return None;
         }
         let video = self.dimensions().unwrap_or(display);
-        self.subtitles.image(self.position(), display, video)
+        let at = shifted(self.position(), self.subtitle_delay);
+        self.subtitles.image(at, display, video)
+    }
+
+    /// Shows subtitles `delay_ms` later than their times (earlier when negative; VLC's subtitle delay), within
+    /// ±[`MAX_SUBTITLE_DELAY_MS`].
+    pub fn set_subtitle_delay(&mut self, delay_ms: i64) {
+        self.subtitle_delay = delay_ms.clamp(-MAX_SUBTITLE_DELAY_MS, MAX_SUBTITLE_DELAY_MS);
+    }
+
+    /// The subtitle delay, in milliseconds.
+    #[must_use]
+    pub fn subtitle_delay(&self) -> i64 {
+        self.subtitle_delay
     }
 
     /// Starts recording what's playing, from the current position, into `path` (mpv's `stream-record`): the
@@ -1133,6 +1149,19 @@ fn probe(
         has_sound: Some(info.best(StreamKind::Audio).is_some()),
         subtitles: crate::subtitles::embedded_tracks(info),
         beside,
+    }
+}
+
+/// The furthest subtitles can be moved: ten minutes either way.
+pub const MAX_SUBTITLE_DELAY_MS: i64 = 600_000;
+
+/// The subtitle time to show at `position` with subtitles `delay_ms` late: `position - delay`, not before 0.
+fn shifted(position: Duration, delay_ms: i64) -> Duration {
+    let by = Duration::from_millis(delay_ms.unsigned_abs());
+    if delay_ms >= 0 {
+        position.saturating_sub(by)
+    } else {
+        position.saturating_add(by)
     }
 }
 
