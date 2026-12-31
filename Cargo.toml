@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 # Our lumina-video fork, pinned by exact rev (AGENTS.md section 3); changes land there, nothing goes upstream. lumina
 # decodes, plays audio and paces frames; default features (ffmpeg, device-audio) are the ones the player needs.
-lumina-video-core = { git = "https://github.com/cinevale/lumina-video", rev = "4ef380f9b4d62706ecbfc93c81aa20426c0ef896" }
+lumina-video-core = { git = "https://github.com/cinevale/lumina-video", rev = "fa70d3adf700da49493bd36e945cf8a218602f56" }
 # Our GPUI fork (main after its video-surface and HDR PRs): the element draws frames with `paint_surface`. No default
 # features: the library needs no image decoders or platform.
 gpui = { git = "https://github.com/cinevale/gpui", rev = "c710f7b7308229309633b494bdec03b1f7e62ca9", default-features = false }

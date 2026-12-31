@@ -400,6 +400,57 @@ fn seek_lands_near_the_target() {
     );
 }
 
+/// After playing, then pausing, a seek shows its frame while still paused (the Cinevale player's seek bar): lumina's
+/// scheduler, paused, hands out frames only on its stopped clock, so the frame from the new position never came
+/// out until play.
+#[test]
+fn a_seek_while_paused_after_playing_shows_its_frame() {
+    let mut player = open_muted(H264);
+    player.play();
+    poll_until(&mut player, OPEN, "playing", |p, frames| {
+        frames.len() > 10 && p.position() > Duration::from_millis(500)
+    });
+    player.pause();
+    poll_until(&mut player, Duration::from_secs(5), "paused", |p, _| {
+        p.state() == State::Paused
+    });
+    let target = Duration::from_secs(20);
+    player.seek(target);
+    let frames = poll_until(
+        &mut player,
+        Duration::from_secs(5),
+        "the seek's frame, still paused",
+        |_, frames| {
+            frames
+                .last()
+                .is_some_and(|f| f.pts >= target.saturating_sub(Duration::from_millis(100)))
+        },
+    );
+    let shown = frames.last().expect("waited for it").pts;
+    assert!(
+        shown <= target + Duration::from_millis(500),
+        "showed {shown:?}"
+    );
+    assert_eq!(
+        player.state(),
+        State::Paused,
+        "the seek didn't start playback"
+    );
+    // Play goes on from there.
+    player.play();
+    let frames = poll_until(
+        &mut player,
+        Duration::from_secs(5),
+        "playing on",
+        |_, frames| frames.len() > 10,
+    );
+    let last = frames.last().expect("waited for them").pts;
+    assert!(
+        last > target && last < target + Duration::from_secs(3),
+        "played on at {last:?}"
+    );
+}
+
 #[test]
 fn start_and_end_bound_playback() {
     let path = media(H264);
