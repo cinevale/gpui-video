@@ -24,7 +24,7 @@ pub use element::VideoView;
 #[cfg(feature = "hwdec")]
 pub use player::Decoding;
 pub use player::{DecodePath, DecodePathInfo, Player, PlayerError, Source, State};
-pub use record::RecordError;
+pub use record::{RecordError, RecordingFinish};
 pub use subtitles::{SubtitleError, SubtitleImage, SubtitleTrack};
 #[cfg(feature = "torrents")]
 pub use torrent::TorrentFile;

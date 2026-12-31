@@ -91,6 +91,37 @@ fn a_recording_is_finished_whole_with_every_stream() {
     std::fs::remove_dir_all(&dir).expect("clean up");
 }
 
+/// `take_recording` stops the writer at once and hands back a finish that runs on another thread (the app's UI
+/// thread never waits for the trailer and the sync).
+#[test]
+fn a_taken_recording_finishes_on_another_thread() {
+    fn send<T: Send>(_: &T) {}
+    let mut player = open_muted(MKV);
+    let dir = scratch("take");
+    let path = dir.join("recording.mkv");
+    player.play();
+    poll_until(&mut player, OPEN, "playing", |_, frames| frames.len() > 3);
+    player.start_recording(&path).expect("recording starts");
+    let from = player.position();
+    poll_until(&mut player, OPEN, "1 s of playback", |p, _| {
+        p.position() > from + Duration::from_secs(1)
+    });
+    let finish = player.take_recording().expect("a recording to take");
+    send(&finish);
+    assert!(!player.recording(), "the player isn't recording any more");
+    assert!(player.take_recording().is_none(), "taken once");
+    let finished = std::thread::spawn(move || finish.wait())
+        .join()
+        .expect("the thread ran")
+        .expect("finished");
+    assert_eq!(finished, path);
+    assert!(path.exists() && !part(&path).exists(), "renamed into place");
+    if let Some((duration, _)) = probe(&path) {
+        assert!(duration >= 1.0, "{duration} s");
+    }
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
 #[test]
 fn dropping_the_player_finishes_the_recording() {
     let mut player = open_muted(MKV);

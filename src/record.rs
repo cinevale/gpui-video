@@ -103,6 +103,11 @@ impl Recorder {
         self.playhead.store(micros(position), Ordering::Relaxed);
     }
 
+    /// Tells the writer to stop at its next packet, without waiting for it.
+    pub(crate) fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
     /// Stops, finishes the file and renames it into place.
     pub(crate) fn stop(mut self) -> Result<PathBuf, RecordError> {
         self.finish()?;
@@ -241,6 +246,29 @@ fn ticks_to_micros(ticks: i64, base: ffmpeg::Rational) -> i64 {
         return 0;
     }
     i64::try_from(i128::from(ticks) * num * 1_000_000 / den).unwrap_or(i64::MAX)
+}
+
+/// A recording told to stop, still finishing (its last packets, the trailer, the sync and the rename): from
+/// [`crate::Player::take_recording`]. [`Send`], so the owner can wait for it off the UI thread. Dropped without
+/// [`RecordingFinish::wait`], it's finished all the same.
+pub struct RecordingFinish(pub(crate) Recorder);
+
+impl RecordingFinish {
+    /// Waits for the file to be finished and in place; returns where it is.
+    ///
+    /// # Errors
+    /// [`RecordError::Write`] if writing failed; nothing is left behind then.
+    pub fn wait(self) -> Result<PathBuf, RecordError> {
+        self.0.stop()
+    }
+}
+
+impl std::fmt::Debug for RecordingFinish {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RecordingFinish")
+            .field(&self.0.path)
+            .finish()
+    }
 }
 
 #[cfg(test)]

@@ -749,6 +749,16 @@ impl Player {
         Ok(())
     }
 
+    /// Stops recording without waiting for the file to be finished: the writer stops at once, and the returned
+    /// handle finishes the file wherever it's waited on (off the UI thread: finishing writes and syncs the file).
+    /// `None` when nothing is recording.
+    pub fn take_recording(&mut self) -> Option<crate::record::RecordingFinish> {
+        self.recording.take().map(|recorder| {
+            recorder.signal_stop();
+            crate::record::RecordingFinish(recorder)
+        })
+    }
+
     /// Stops recording and finishes the file; returns its path, or `None` if nothing was recording. Blocks while
     /// the file is finished (trailer, sync, rename): short, but call it off the UI thread for a slow disk.
     ///
