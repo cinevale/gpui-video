@@ -12,8 +12,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lumina_video_core::colour::ColourInfo;
-use lumina_video_core::ffmpeg_media;
-use lumina_video_core::media_backend::{MediaProviders, StreamKind, default_providers};
+use lumina_video_core::ffmpeg_media::{self, FfmpegDemuxerProvider};
+
+use crate::network::{Failure, FailureKind, NetworkOptions};
+#[cfg(feature = "hwdec")]
+use lumina_video_core::media_backend::default_providers;
+use lumina_video_core::media_backend::{DemuxerProvider as _, MediaProviders, StreamKind};
 use lumina_video_core::player::CorePlayer;
 use lumina_video_core::video::{VideoFrame as LuminaFrame, VideoState};
 
@@ -158,6 +162,12 @@ pub struct Player {
     // Where the last seek goes, until a frame from there arrives: earlier frames are from before it.
     seek_target: Option<Duration>,
     last_frame: Option<VideoFrame>,
+    // How the source is opened (headers, checked TLS), for every open of it.
+    network: NetworkOptions,
+    // Why the source failed, once known; while an https failure's certificate is checked (`failure_check`, joined
+    // in Drop, a few seconds at most), the player still says it's opening.
+    failure: Option<Failure>,
+    failure_check: Option<JoinHandle<Option<String>>>,
 }
 
 impl Player {
@@ -173,6 +183,20 @@ impl Player {
         start: Option<Duration>,
         end: Option<Duration>,
     ) -> Result<Self, PlayerError> {
+        Self::open_network(source, start, end, NetworkOptions::default())
+    }
+
+    /// As [`Player::open`], opening a network source with `network`: its headers, and whether its TLS certificate is
+    /// checked (on unless the user asked to open it anyway). Its failure says why ([`Player::failure`]).
+    ///
+    /// # Errors
+    /// As [`Player::open`].
+    pub fn open_network(
+        source: &Source,
+        start: Option<Duration>,
+        end: Option<Duration>,
+        network: NetworkOptions,
+    ) -> Result<Self, PlayerError> {
         Self::open_providers(
             source,
             start,
@@ -180,6 +204,7 @@ impl Player {
             ffmpeg_media::providers(),
             #[cfg(feature = "hwdec")]
             Decoding::Software,
+            network,
         )
     }
 
@@ -196,12 +221,27 @@ impl Player {
         end: Option<Duration>,
         decoding: Decoding,
     ) -> Result<Self, PlayerError> {
+        Self::open_with_network(source, start, end, decoding, NetworkOptions::default())
+    }
+
+    /// As [`Player::open_with`], opening a network source with `network` (see [`Player::open_network`]).
+    ///
+    /// # Errors
+    /// As [`Player::open`].
+    #[cfg(feature = "hwdec")]
+    pub fn open_with_network(
+        source: &Source,
+        start: Option<Duration>,
+        end: Option<Duration>,
+        decoding: Decoding,
+        network: NetworkOptions,
+    ) -> Result<Self, PlayerError> {
         let providers = match decoding {
             Decoding::Software => ffmpeg_media::providers(),
             Decoding::Hardware => default_providers().unwrap_or_else(ffmpeg_media::providers),
             Decoding::HardwareZeroCopy => zero_copy_providers(),
         };
-        Self::open_providers(source, start, end, providers, decoding)
+        Self::open_providers(source, start, end, providers, decoding, network)
     }
 
     /// How this player decodes, as opened or after [`Player::use_cpu_frames`].
@@ -223,7 +263,8 @@ impl Player {
         let position = self.position();
         let playing = self.pending_play || self.state() == State::Playing;
         let (speed, volume, muted) = (self.speed(), self.volume(), self.muted());
-        let providers = default_providers().unwrap_or_else(ffmpeg_media::providers);
+        let mut providers = default_providers().unwrap_or_else(ffmpeg_media::providers);
+        providers.demuxer = Arc::new(FfmpegDemuxerProvider::with_network(self.network.clone()));
         #[cfg(feature = "torrents")]
         let providers = {
             let mut providers = providers;
@@ -253,6 +294,7 @@ impl Player {
         end: Option<Duration>,
         providers: MediaProviders,
         #[cfg(feature = "hwdec")] decoding: Decoding,
+        network: NetworkOptions,
     ) -> Result<Self, PlayerError> {
         if let (Some(s), Some(e)) = (start, end)
             && e <= s
@@ -260,8 +302,9 @@ impl Player {
             return Err(PlayerError::InvalidRange);
         }
         let url = source_url(source)?;
-        #[cfg(feature = "torrents")]
         let mut providers = providers;
+        // The source's own demuxer opens it with the network options; a torrent's replaces it below.
+        providers.demuxer = Arc::new(FfmpegDemuxerProvider::with_network(network.clone()));
         #[cfg(feature = "torrents")]
         let (server, bytes, url) = match source {
             Source::Torrent(file) => {
@@ -280,6 +323,7 @@ impl Player {
         core.init_decoder();
         let probe_cancel = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&probe_cancel);
+        let probe_network = network.clone();
         let (probe_url, file) = (
             url.clone(),
             if let Source::Path(path) = source {
@@ -294,7 +338,7 @@ impl Player {
         // (player.rs:230) leaves audio_thread None (:263), which play/pause/seek/tracks/speed drive (:593-1017).
         let probe = std::thread::Builder::new()
             .name("gpui-video probe".into())
-            .spawn(move || probe(&probe_url, file.as_deref(), cancel))
+            .spawn(move || probe(&probe_url, file.as_deref(), &probe_network, cancel))
             .ok();
         Ok(Self {
             core,
@@ -306,7 +350,11 @@ impl Player {
             probe,
             probe_cancel,
             colour: None,
-            subtitles: Subtitles::new(),
+            subtitles: {
+                let mut subtitles = Subtitles::new();
+                subtitles.network = network.clone();
+                subtitles
+            },
             recording: None,
             start: start.filter(|s| !s.is_zero()),
             end,
@@ -322,6 +370,9 @@ impl Player {
             held: None,
             seek_target: None,
             last_frame: None,
+            network,
+            failure: None,
+            failure_check: None,
         })
     }
 
@@ -350,7 +401,8 @@ impl Player {
             }
             self.on_opened();
         }
-        if matches!(self.core.state(), VideoState::Error(_)) {
+        if let VideoState::Error(message) = self.core.state() {
+            self.learn_failure(&message.to_string());
             return Ok(None);
         }
         // Frames wait for the colour probe (a demux-only open, normally done before lumina's decoder), so none is
@@ -424,6 +476,63 @@ impl Player {
         let frame = VideoFrame::from_lumina(frame, colour)?;
         self.last_frame = Some(frame.clone());
         Ok(Some(frame))
+    }
+
+    /// Why the source failed, once it has ([`State::Failed`]).
+    #[must_use]
+    pub fn failure(&self) -> Option<&Failure> {
+        self.failure.as_ref()
+    }
+
+    /// Works out why the source failed: at once from `FFmpeg`'s words, or, for an https source opened checked,
+    /// after a certificate check on its own thread (a TLS handshake, no request: see
+    /// [`crate::network::certificate_problem`]).
+    fn learn_failure(&mut self, message: &str) {
+        if self.failure.is_some() {
+            return;
+        }
+        let checks_certificate =
+            self.network.verify_tls && self.url.to_ascii_lowercase().starts_with("https://");
+        if !checks_certificate {
+            self.failure = Some(Failure {
+                kind: crate::network::classify(message),
+                message: message.to_owned(),
+            });
+            return;
+        }
+        match &self.failure_check {
+            None => {
+                let url = self.url.clone();
+                self.failure_check = std::thread::Builder::new()
+                    .name("gpui-video certificate check".into())
+                    .spawn(move || crate::network::certificate_problem(&url))
+                    .ok();
+                if self.failure_check.is_none() {
+                    self.failure = Some(Failure {
+                        kind: crate::network::classify(message),
+                        message: message.to_owned(),
+                    });
+                }
+            }
+            Some(check) if check.is_finished() => {
+                let problem = self
+                    .failure_check
+                    .take()
+                    .and_then(|check| check.join().ok())
+                    .flatten();
+                self.failure = Some(match problem {
+                    Some(why) => Failure {
+                        kind: FailureKind::Certificate,
+                        message: why,
+                    },
+                    None => Failure {
+                        kind: crate::network::classify(message),
+                        message: message.to_owned(),
+                    },
+                });
+            }
+            Some(_) => {}
+        }
     }
 
     /// The frame shown last (or `None` before the first): for a screenshot with [`VideoFrame::save_png`], run off
@@ -637,6 +746,8 @@ impl Player {
             return State::Ended;
         }
         match self.core.state() {
+            // Failed once it's known why (`poll_at` finds out; an https certificate takes a moment to check).
+            VideoState::Loading | VideoState::Error(_) if self.failure.is_none() => State::Opening,
             VideoState::Loading => State::Opening,
             VideoState::Ready | VideoState::Paused { .. } => {
                 if self.pending_play {
@@ -745,7 +856,12 @@ impl Player {
     pub fn start_recording(&mut self, path: &Path) -> Result<(), PlayerError> {
         self.stop_recording()?;
         let location = lumina_video_core::ffmpeg_media::input_location(&self.url).into_owned();
-        self.recording = Some(Recorder::start(location, self.position(), path)?);
+        self.recording = Some(Recorder::start(
+            location,
+            self.position(),
+            path,
+            self.network.clone(),
+        )?);
         Ok(())
     }
 
@@ -785,6 +901,10 @@ impl Drop for Player {
         if let Some(probe) = self.probe.take() {
             // A probe that panicked has nothing to clean up; its colour is simply not used.
             let _ = probe.join();
+        }
+        // Bounded by its timeouts (a few seconds); its answer isn't needed any more.
+        if let Some(check) = self.failure_check.take() {
+            let _ = check.join();
         }
         // `core` drops after this, stopping and joining lumina's threads (CorePlayer::drop).
     }
@@ -886,10 +1006,15 @@ fn follows_audio_clock(has_sound: Option<bool>, audio_available: bool) -> bool {
     has_sound != Some(false) && audio_available
 }
 
-fn probe(url: &str, file: Option<&Path>, cancel: Arc<AtomicBool>) -> Probe {
+fn probe(
+    url: &str,
+    file: Option<&Path>,
+    network: &NetworkOptions,
+    cancel: Arc<AtomicBool>,
+) -> Probe {
     let beside = file.map_or_else(Vec::new, crate::subtitles::beside);
-    let Some(demuxer) =
-        default_providers().and_then(|p| p.demuxer.open_cancellable(url, cancel).ok())
+    let Ok(demuxer) =
+        FfmpegDemuxerProvider::with_network(network.clone()).open_cancellable(url, cancel)
     else {
         return Probe {
             beside,

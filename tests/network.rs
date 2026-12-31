@@ -1,0 +1,335 @@
+//! Network sources (G1), offline: local HTTP and HTTPS servers. A source whose certificate doesn't check out fails as
+//! a certificate failure and plays when opened unchecked; headers arrive clean; a remote playlist can't reach local
+//! files; a missing file is a network failure. Skipped without ffmpeg (to make the clip) or openssl (the
+//! certificate).
+
+mod common;
+
+use std::io::{BufReader, Read as _, Write as _};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::{poll_until, run_tool};
+use gpui_video::{FailureKind, NetworkOptions, Player, Source, State};
+
+const OPEN: Duration = Duration::from_secs(20);
+
+/// An empty scratch folder for this test.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gpui-video-net-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}
+
+/// A 2 s test clip (MPEG-TS, so it plays from any byte), or `None` without ffmpeg.
+fn clip(dir: &Path) -> Option<PathBuf> {
+    let path = dir.join("clip.ts");
+    run_tool(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=2",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-f",
+            "mpegts",
+            "-y",
+            path.to_str()?,
+        ],
+    )?;
+    Some(path)
+}
+
+/// Reads one HTTP request's head; returns its lines.
+fn request_head(reader: &mut impl std::io::BufRead) -> Vec<String> {
+    let mut lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+            return lines;
+        }
+        lines.push(line.trim_end().to_owned());
+    }
+}
+
+/// Answers one request on `out`: `files` by path (`/name`), 404 otherwise; `Range: bytes=N-` honoured.
+fn answer(
+    out: &mut impl std::io::Write,
+    head: &[String],
+    files: &[(String, Vec<u8>)],
+) -> std::io::Result<()> {
+    let path = head
+        .first()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("/");
+    let from = head
+        .iter()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("range: bytes=")
+                .map(str::to_owned)
+        })
+        .and_then(|r| {
+            r.split('-')
+                .next()
+                .and_then(|n| n.trim().parse::<usize>().ok())
+        });
+    let Some((_, body)) = files.iter().find(|(name, _)| format!("/{name}") == path) else {
+        return out.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    };
+    let start = from.unwrap_or(0).min(body.len());
+    let status = if from.is_some() {
+        "206 Partial Content"
+    } else {
+        "200 OK"
+    };
+    write!(
+        out,
+        "HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\n\r\n",
+        body.len().saturating_sub(1),
+        body.len(),
+        body.len() - start
+    )?;
+    out.write_all(&body[start..])
+}
+
+/// A plain HTTP server for `files`, keeping every request's head. Runs until the test process ends.
+fn http_server(files: Vec<(String, Vec<u8>)>) -> (u16, Arc<Mutex<Vec<Vec<String>>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&seen);
+    let files = Arc::new(files);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (files, kept) = (Arc::clone(&files), Arc::clone(&kept));
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut out = stream;
+                loop {
+                    let head = request_head(&mut reader);
+                    if head.is_empty() {
+                        return;
+                    }
+                    kept.lock().expect("lock").push(head.clone());
+                    if answer(&mut out, &head, &files).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// An HTTPS server for `files` with a self-signed certificate for 127.0.0.1, or `None` without openssl.
+fn https_server(dir: &Path, files: Vec<(String, Vec<u8>)>) -> Option<u16> {
+    use rustls::pki_types::pem::PemObject as _;
+    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    run_tool(
+        "openssl",
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            // An extension makes it X.509 version 3 (LibreSSL writes version 1 otherwise, which rustls refuses).
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+            key.to_str()?,
+            "-out",
+            cert.to_str()?,
+        ],
+    )?;
+    let certs = rustls::pki_types::CertificateDer::pem_file_iter(&cert)
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_file(&key).ok()?;
+    #[allow(deprecated, reason = "a local test server")]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .ok()?,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let files = Arc::new(files);
+    std::thread::spawn(move || {
+        for socket in listener.incoming().flatten() {
+            let (config, files) = (Arc::clone(&config), Arc::clone(&files));
+            std::thread::spawn(move || {
+                let Ok(connection) = rustls::ServerConnection::new(config) else {
+                    return;
+                };
+                let mut tls = rustls::StreamOwned::new(connection, socket);
+                loop {
+                    let mut head_bytes = Vec::new();
+                    let mut byte = [0u8; 1];
+                    // A handshake refused by the client ends here.
+                    while !head_bytes.ends_with(b"\r\n\r\n") {
+                        if tls.read(&mut byte).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head_bytes.push(byte[0]);
+                    }
+                    let head: Vec<String> = String::from_utf8_lossy(&head_bytes)
+                        .lines()
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    if answer(&mut tls, &head, &files).is_err() || tls.flush().is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Some(port)
+}
+
+fn open(url: String, network: NetworkOptions) -> Player {
+    let mut player =
+        Player::open_network(&Source::Url(url), None, None, network).expect("valid source");
+    player.set_muted(true);
+    player
+}
+
+#[test]
+fn an_untrusted_certificate_fails_as_one_and_plays_when_opened_anyway() {
+    let dir = scratch("tls");
+    let Some(clip) = clip(&dir) else {
+        eprintln!("SKIPPED: no test clip");
+        return;
+    };
+    let bytes = std::fs::read(&clip).expect("clip");
+    let Some(port) = https_server(&dir, vec![("clip.ts".into(), bytes)]) else {
+        eprintln!("SKIPPED: no HTTPS server (openssl?)");
+        return;
+    };
+    let url = format!("https://127.0.0.1:{port}/clip.ts");
+    assert!(
+        gpui_video::network::certificate_problem(&url).is_some_and(|why| why.contains("trusted")),
+        "the check names the problem"
+    );
+    let mut checked = open(url.clone(), NetworkOptions::default());
+    poll_until(&mut checked, OPEN, "the failure", |p, _| {
+        matches!(p.state(), State::Failed(_))
+    });
+    let failure = checked.failure().expect("a failure");
+    assert_eq!(failure.kind, FailureKind::Certificate, "{failure:?}");
+    // Open anyway: this open only, unchecked.
+    let mut anyway = open(
+        url,
+        NetworkOptions {
+            verify_tls: false,
+            ..NetworkOptions::default()
+        },
+    );
+    anyway.play();
+    let frames = poll_until(&mut anyway, OPEN, "frames, unchecked", |_, frames| {
+        frames.len() > 5
+    });
+    assert!(!frames.is_empty());
+    assert!(anyway.failure().is_none());
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
+#[test]
+fn headers_arrive_without_line_breaks() {
+    let dir = scratch("headers");
+    let Some(clip) = clip(&dir) else {
+        eprintln!("SKIPPED: no test clip");
+        return;
+    };
+    let (port, seen) = http_server(vec![(
+        "clip.ts".into(),
+        std::fs::read(&clip).expect("clip"),
+    )]);
+    let mut player = open(
+        format!("http://127.0.0.1:{port}/clip.ts"),
+        NetworkOptions {
+            referer: Some("http://tv.example/\r\nX-Evil: 1".into()),
+            user_agent: Some("Cinevale-test".into()),
+            verify_tls: true,
+        },
+    );
+    poll_until(&mut player, OPEN, "opened", |p, _| {
+        p.state() == State::Paused
+    });
+    let seen = seen.lock().expect("lock").clone();
+    let first = seen.first().expect("a request");
+    eprintln!("request: {first:?}");
+    assert!(
+        first
+            .iter()
+            .any(|l| l == "Referer: http://tv.example/X-Evil: 1"),
+        "{first:?}"
+    );
+    assert!(
+        first.iter().any(|l| l == "User-Agent: Cinevale-test"),
+        "{first:?}"
+    );
+    assert!(
+        seen.iter().flatten().all(|l| !l.starts_with("X-Evil")),
+        "no header made from a line break"
+    );
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
+#[test]
+fn a_remote_playlist_cant_reach_local_files_and_a_missing_file_is_a_network_failure() {
+    let dir = scratch("whitelist");
+    let Some(clip) = clip(&dir) else {
+        eprintln!("SKIPPED: no test clip");
+        return;
+    };
+    let playlist = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nfile://{}\n#EXT-X-ENDLIST\n",
+        clip.display()
+    );
+    let (port, _) = http_server(vec![("list.m3u8".into(), playlist.into_bytes())]);
+    let mut remote = open(
+        format!("http://127.0.0.1:{port}/list.m3u8"),
+        NetworkOptions::default(),
+    );
+    remote.play();
+    let frames = poll_until(&mut remote, OPEN, "the refusal", |p, _| {
+        matches!(p.state(), State::Failed(_))
+    });
+    assert!(frames.is_empty(), "nothing from the local file played");
+
+    let mut missing = open(
+        format!("http://127.0.0.1:{port}/missing.ts"),
+        NetworkOptions::default(),
+    );
+    poll_until(&mut missing, OPEN, "the failure", |p, _| {
+        matches!(p.state(), State::Failed(_))
+    });
+    assert_eq!(
+        missing.failure().map(|f| f.kind),
+        Some(FailureKind::Network),
+        "{:?}",
+        missing.failure()
+    );
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}

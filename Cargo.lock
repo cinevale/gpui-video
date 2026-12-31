@@ -2151,8 +2151,11 @@ dependencies = [
  "objc2-core-video",
  "pkg-config",
  "png",
+ "rustls",
  "thiserror 2.0.27",
  "tokio",
+ "url",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -3713,7 +3716,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 [[package]]
 name = "lumina-video-core"
 version = "0.2.2"
-source = "git+https://github.com/cinevale/lumina-video?rev=fa70d3adf700da49493bd36e945cf8a218602f56#fa70d3adf700da49493bd36e945cf8a218602f56"
+source = "git+https://github.com/cinevale/lumina-video?rev=b5e2861dd6bdc566b5fed558d3d143819a95a105#b5e2861dd6bdc566b5fed558d3d143819a95a105"
 dependencies = [
  "android-activity",
  "ash",

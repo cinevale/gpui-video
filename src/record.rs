@@ -81,6 +81,7 @@ impl Recorder {
         location: String,
         from: Duration,
         path: &Path,
+        network: crate::network::NetworkOptions,
     ) -> Result<Self, RecordError> {
         let format = format_for(path).ok_or(RecordError::Format)?;
         if path.to_str().is_none_or(|p| p.contains('\0')) {
@@ -94,7 +95,7 @@ impl Recorder {
             std::thread::Builder::new()
                 .name("gpui-video record".into())
                 .spawn(move || {
-                    let written = remux(&location, from, &part, format, &stop, &playhead);
+                    let written = remux(&location, from, &part, format, &network, &stop, &playhead);
                     if written.is_err() {
                         // Nothing half-written stays behind; a missing file is fine.
                         let _ = std::fs::remove_file(&part);
@@ -173,6 +174,7 @@ fn remux(
     from: Duration,
     part: &Path,
     format: &str,
+    network: &crate::network::NetworkOptions,
     stop: &Arc<AtomicBool>,
     playhead: &AtomicU64,
 ) -> Result<Option<Duration>, String> {
@@ -180,9 +182,12 @@ fn remux(
     // shortcut: a second open of the source, as for subtitles: lumina's demuxer doesn't hand out its packets, so
     // a network source is fetched again. Tee lumina's packets when it can.
     let interrupt = Arc::clone(stop);
-    let mut input = match ffmpeg::format::input_with_interrupt(location, move || {
-        interrupt.load(Ordering::Acquire)
-    }) {
+    let options = lumina_video_core::ffmpeg_media::open_dictionary(location, network);
+    let mut input = match ffmpeg::format::input_with_interrupt_and_dictionary(
+        location,
+        move || interrupt.load(Ordering::Acquire),
+        options,
+    ) {
         Ok(input) => input,
         // Stopped while the source was opening: nothing was caught.
         Err(_) if stop.load(Ordering::Acquire) => return Ok(None),

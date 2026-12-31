@@ -13,6 +13,7 @@ pub mod convert;
 mod dmabuf;
 pub mod element;
 mod ff;
+pub mod network;
 pub mod player;
 mod record;
 pub mod subtitles;
@@ -22,6 +23,7 @@ pub mod torrent;
 
 pub use convert::{ScreenshotError, VideoFrame};
 pub use element::VideoView;
+pub use network::{Failure, FailureKind, NetworkOptions};
 #[cfg(feature = "hwdec")]
 pub use player::Decoding;
 pub use player::{DecodePath, DecodePathInfo, Player, PlayerError, Source, State};

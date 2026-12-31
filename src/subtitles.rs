@@ -179,6 +179,8 @@ pub(crate) struct Subtitles {
     selected: Option<u32>,
     active: Option<Active>,
     error: Option<SubtitleError>,
+    /// How the source is opened again for an embedded track (its headers, checked TLS).
+    pub(crate) network: crate::network::NetworkOptions,
 }
 
 impl Subtitles {
@@ -188,6 +190,7 @@ impl Subtitles {
             selected: None,
             active: None,
             error: None,
+            network: crate::network::NetworkOptions::default(),
         }
     }
 
@@ -278,7 +281,7 @@ impl Subtitles {
         self.error = None;
         self.selected = id;
         if let Some(origin) = origin {
-            self.active = Some(Active::start(origin, source, position)?);
+            self.active = Some(Active::start(origin, source, position, &self.network)?);
         }
         Ok(())
     }
@@ -341,7 +344,12 @@ struct Active {
 }
 
 impl Active {
-    fn start(origin: Origin, source: &str, position: Duration) -> Result<Self, SubtitleError> {
+    fn start(
+        origin: Origin,
+        source: &str,
+        position: Duration,
+        network: &crate::network::NetworkOptions,
+    ) -> Result<Self, SubtitleError> {
         let (location, stream) = match origin {
             Origin::Embedded(stream) => (
                 lumina_video_core::ffmpeg_media::input_location(source).into_owned(),
@@ -350,7 +358,7 @@ impl Active {
             Origin::File(path) => (path.to_string_lossy().into_owned(), None),
         };
         Ok(Self {
-            reader: Reader::spawn(location, stream, position)?,
+            reader: Reader::spawn(location, stream, position, network.clone())?,
             ass: None,
             seen: HashSet::new(),
             pictures: Vec::new(),
@@ -493,6 +501,7 @@ impl Reader {
         location: String,
         stream: Option<usize>,
         position: Duration,
+        network: crate::network::NetworkOptions,
     ) -> Result<Self, SubtitleError> {
         let (cue_tx, cues) = sync_channel(CUE_QUEUE);
         // One pending seek is enough: a newer one replaces it (Reader::seek drops the send when full).
@@ -507,7 +516,7 @@ impl Reader {
                 .name("gpui-video subtitles".into())
                 .spawn(move || {
                     let failed = read(
-                        &location, stream, position, &stop, &playhead, &seek_rx, &cue_tx,
+                        &location, stream, position, &network, &stop, &playhead, &seek_rx, &cue_tx,
                     );
                     if let Err(why) = failed {
                         // The player may be gone already; then nobody needs to know.
@@ -585,10 +594,15 @@ fn ms(ticks: Option<i64>, base: ffmpeg::Rational) -> Option<i64> {
 
 /// The reader thread: opens `location`, decodes the subtitle stream (`stream`, or the first one) and sends cues
 /// until stopped, keeping `READ_AHEAD` ahead of the playhead and starting again after each seek.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the reader thread's whole world, owned by Reader::spawn"
+)]
 fn read(
     location: &str,
     stream: Option<usize>,
     position: Duration,
+    network: &crate::network::NetworkOptions,
     stop: &Arc<AtomicBool>,
     playhead: &AtomicU64,
     seeks: &Receiver<Duration>,
@@ -598,9 +612,12 @@ fn read(
     // shortcut: a second, demux-only open of the source (as the colour probe does), because lumina gives no access
     // to its demuxer's subtitle packets: a network source is fetched twice. Read lumina's packets when it can.
     let interrupt = Arc::clone(stop);
-    let mut input =
-        ffmpeg::format::input_with_interrupt(location, move || interrupt.load(Ordering::Acquire))
-            .map_err(|e| format!("can't open: {e}"))?;
+    let mut input = ffmpeg::format::input_with_interrupt_and_dictionary(
+        location,
+        move || interrupt.load(Ordering::Acquire),
+        lumina_video_core::ffmpeg_media::open_dictionary(location, network),
+    )
+    .map_err(|e| format!("can't open: {e}"))?;
     let chosen = match stream {
         Some(index) => input.stream(index),
         None => input.streams().best(ffmpeg::media::Type::Subtitle),
