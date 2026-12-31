@@ -26,6 +26,9 @@ pub use element::VideoView;
 pub use network::{Failure, FailureKind, NetworkOptions};
 #[cfg(feature = "hwdec")]
 pub use player::Decoding;
+/// The audio output devices as (stable id, name), and the one new players open on (`None`: the system's default; a
+/// device that's gone falls back to it). A player already open keeps its device: reopen to switch.
+pub use lumina_video_core::audio::{output_devices, preferred_output_device, set_preferred_output_device};
 pub use player::{
     CacheState, Chapter, DecodePath, DecodePathInfo, MAX_VOLUME, Player, PlayerError, Source, State,
 };
