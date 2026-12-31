@@ -1,7 +1,7 @@
-//! Plays a video file in a GPUI window: space or a click plays and pauses.
+//! Plays a video file or an http(s) URL in a GPUI window: space or a click plays and pauses.
 //!
 //! ```sh
-//! cargo run --release --example play -- path/to/video.mp4 [--quit-after SECONDS] [--mute] [--crop W:H]
+//! cargo run --release --example play -- <path/to/video.mp4 or URL> [--quit-after SECONDS] [--mute] [--crop W:H]
 //!     [--aspect W:H] [--sub FILE]... [--seek SECONDS]
 //! ```
 //!
@@ -138,7 +138,11 @@ fn main() {
         }
     }
 
-    let source = Source::Path(path.into());
+    let source = if path.contains("://") {
+        Source::Url(path)
+    } else {
+        Source::Path(path.into())
+    };
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.0), px(720.0)), cx);
         let options = WindowOptions {
