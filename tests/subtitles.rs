@@ -480,7 +480,7 @@ fn a_larger_text_size_draws_the_text_larger_at_once() {
     poll_until(&mut player, OPEN, "opened", |p, _| p.duration().is_some());
     player.add_subtitle(&srt).expect("a subtitle file");
     player.seek(secs(3.0));
-    let mut drawn = |player: &mut Player| {
+    let drawn = |player: &mut Player| {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             player.poll().expect("frames convert");
