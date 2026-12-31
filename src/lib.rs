@@ -27,7 +27,7 @@ pub use network::{Failure, FailureKind, NetworkOptions};
 #[cfg(feature = "hwdec")]
 pub use player::Decoding;
 pub use player::{
-    CacheState, DecodePath, DecodePathInfo, MAX_VOLUME, Player, PlayerError, Source, State,
+    CacheState, Chapter, DecodePath, DecodePathInfo, MAX_VOLUME, Player, PlayerError, Source, State,
 };
 pub use record::{RecordError, Recorded, RecordingFinish};
 pub use subtitles::{SubtitleError, SubtitleImage, SubtitleTrack};

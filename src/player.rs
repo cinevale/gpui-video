@@ -23,6 +23,7 @@ use lumina_video_core::demux_cache::{CacheHandle, CacheSettings};
 #[cfg(feature = "hwdec")]
 use lumina_video_core::media_backend::default_providers;
 use lumina_video_core::media_backend::{DemuxerProvider, MediaProviders, StreamKind};
+pub use lumina_video_core::media_info::Chapter;
 use lumina_video_core::player::CorePlayer;
 use lumina_video_core::video::{VideoFrame as LuminaFrame, VideoState};
 
@@ -154,6 +155,9 @@ pub struct Player {
     // The last frame handed out (or the seek target until its frame arrives): lumina's own clock reads wrong
     // for files without sound (0.8 s after 6 s of a silent HEVC clip).
     shown: Option<Duration>,
+    // Stepping a frame: playing muted until the next frame is handed out, then paused; holds whether the sound was
+    // muted before, put back when the step ends (or play, pause or mute cut it short).
+    stepping: Option<bool>,
     ended: bool,
     // Our presentation clock for sources without sound (when, at which pts and at which speed it started), and a
     // frame lumina handed out before it was due on it. Restarted by play, pause, seek and speed changes.
@@ -408,6 +412,7 @@ impl Player {
             #[cfg(feature = "hwdec")]
             decoding,
             shown: None,
+            stepping: None,
             ended: false,
             clock: None,
             has_sound: None,
@@ -519,6 +524,9 @@ impl Player {
             return Ok(None);
         }
         self.shown = Some(frame.pts);
+        if self.stepping.is_some() {
+            self.pause();
+        }
         let colour = self.colour();
         let frame = VideoFrame::from_lumina(frame, colour)?;
         self.last_frame = Some(frame.clone());
@@ -668,6 +676,7 @@ impl Player {
 
     /// Plays (or asks to, while still opening). From the end, starts again from the beginning.
     pub fn play(&mut self) {
+        self.end_step();
         if !self.core.is_initialized() {
             self.pending_play = true;
             return;
@@ -686,6 +695,7 @@ impl Player {
 
     /// Pauses; the current frame stays.
     pub fn pause(&mut self) {
+        self.end_step();
         self.pending_play = false;
         self.clock = None;
         self.starved = None;
@@ -751,13 +761,25 @@ impl Player {
 
     /// Mutes or unmutes, keeping the volume.
     pub fn set_muted(&mut self, muted: bool) {
-        self.core.set_muted(muted);
+        match &mut self.stepping {
+            // Applied when the step ends.
+            Some(after) => *after = muted,
+            None => self.core.set_muted(muted),
+        }
+    }
+
+    /// Ends a step: the sound as it was.
+    fn end_step(&mut self) {
+        if let Some(muted) = self.stepping.take() {
+            self.core.set_muted(muted);
+        }
     }
 
     /// Whether the sound is muted.
     #[must_use]
     pub fn muted(&self) -> bool {
-        self.core.audio_handle().is_muted()
+        self.stepping
+            .unwrap_or_else(|| self.core.audio_handle().is_muted())
     }
 
     /// The playback position on the media's timeline: the frame [`Player::poll`] last handed out (or where a
@@ -824,6 +846,34 @@ impl Player {
             VideoState::Ended => State::Ended,
             VideoState::Error(e) => State::Failed(e.to_string()),
         }
+    }
+
+    /// The video's frame rate, once known.
+    #[must_use]
+    pub fn frame_rate(&self) -> Option<f32> {
+        self.core
+            .frame_rate()
+            .filter(|fps| fps.is_finite() && *fps > 0.0)
+    }
+
+    /// The source's chapters, in order (empty when it has none).
+    #[must_use]
+    pub fn chapters(&self) -> Vec<Chapter> {
+        self.core.media_info().chapters
+    }
+
+    /// Shows the next frame and stays paused (VLC's Next Frame): plays, muted, until the decoder hands out the
+    /// next frame. Seeking can't do it: lumina lands a seek within half a second, not on a frame. Returns `false`,
+    /// doing nothing, while opening or at the end.
+    pub fn step_frame(&mut self) -> bool {
+        if !self.core.is_initialized() || self.ended {
+            return false;
+        }
+        let muted = self.muted();
+        self.play();
+        self.core.set_muted(true);
+        self.stepping = Some(muted);
+        true
     }
 
     /// The source's audio tracks.
