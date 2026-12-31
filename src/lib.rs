@@ -16,6 +16,7 @@ mod ff;
 pub mod player;
 mod record;
 pub mod subtitles;
+pub mod thumbnail;
 #[cfg(feature = "torrents")]
 pub mod torrent;
 
@@ -26,5 +27,6 @@ pub use player::Decoding;
 pub use player::{DecodePath, DecodePathInfo, Player, PlayerError, Source, State};
 pub use record::{RecordError, RecordingFinish};
 pub use subtitles::{SubtitleError, SubtitleImage, SubtitleTrack};
+pub use thumbnail::{ThumbnailError, save_thumbnail};
 #[cfg(feature = "torrents")]
 pub use torrent::TorrentFile;
