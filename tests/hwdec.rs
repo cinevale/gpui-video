@@ -9,7 +9,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{H264, HEVC, HEVC_10BIT, media, poll_until, run_tool};
+use common::{AV1, H264, HEVC, HEVC_10BIT, media, poll_until, run_tool};
 use gpui::{CpuFormat, VideoImage};
 use gpui_video::convert::PixelFormat;
 use gpui_video::{DecodePath, Decoding, Player, Source, VideoFrame};
@@ -150,33 +150,41 @@ fn sample_bytes(frame: &VideoFrame) -> Vec<u8> {
     match &surface.image {
         VideoImage::Cpu(planes) => [&planes.y()[..], &planes.cb_cr()[..]].concat(),
         #[cfg(target_os = "macos")]
-        VideoImage::PixelBuffer(buffer) => pixel_buffer_bytes(buffer),
+        VideoImage::PixelBuffer(buffer) => pixel_buffer_bytes(
+            buffer,
+            if frame.format == PixelFormat::P010 {
+                2
+            } else {
+                1
+            },
+        ),
         #[cfg(target_os = "linux")]
         VideoImage::DmaBuf(_) => panic!("Decoding::Hardware gives CPU frames on Linux"),
     }
 }
 
-/// Reads both planes of a bi-planar `CVPixelBuffer` (16-bit samples), without the row padding.
+/// Reads both planes of a bi-planar `CVPixelBuffer` with `sample`-byte samples (1 for NV12, 2 for P010), without the
+/// row padding.
 #[cfg(target_os = "macos")]
 #[allow(
     unsafe_code,
     reason = "reading a locked CVPixelBuffer's planes; the block says why it holds"
 )]
-fn pixel_buffer_bytes(buffer: &objc2_core_video::CVPixelBuffer) -> Vec<u8> {
+fn pixel_buffer_bytes(buffer: &objc2_core_video::CVPixelBuffer, sample: usize) -> Vec<u8> {
     use objc2_core_video::{
         CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
         CVPixelBufferGetHeightOfPlane, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress,
         CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVReturnSuccess,
     };
     // SAFETY: the buffer is locked read-only for the reads below and unlocked after; each plane holds `height` rows of
-    // `stride` bytes, of which the first `width` samples of 2 bytes (Y) or 2 samples of 2 bytes (CbCr) are the picture.
+    // `stride` bytes, of which the first `width` samples (Y) or sample pairs (CbCr) are the picture.
     unsafe {
         assert_eq!(
             CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly),
             kCVReturnSuccess
         );
         let mut bytes = Vec::new();
-        for (plane, bytes_per_pixel) in [(0, 2), (1, 4)] {
+        for (plane, bytes_per_pixel) in [(0, sample), (1, 2 * sample)] {
             let base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane).cast::<u8>();
             assert!(!base.is_null(), "plane {plane} has no address");
             let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
@@ -204,6 +212,42 @@ fn h264_decodes_in_hardware_with_every_frame() {
 #[ignore = "needs a hardware decoder"]
 fn hevc_decodes_in_hardware_with_every_frame() {
     hardware(HEVC, PixelFormat::Nv12, CpuFormat::Nv12);
+}
+
+/// AV1 decodes in hardware (Apple M3 and later; cinevale/hwmedia `av1-decode-trials`, lumina `av1-hardware`), with
+/// every frame, and the planes handed to the renderer are `FFmpeg`'s own NV12 decode byte for byte (AV1 decoding is
+/// exact, so any difference is a fault).
+#[test]
+#[ignore = "needs a hardware decoder with AV1"]
+fn av1_decodes_in_hardware_as_ffmpeg_does() {
+    let frames = hardware(AV1, PixelFormat::Nv12, CpuFormat::Nv12);
+    let path = media(AV1);
+    let theirs = run_tool(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-i",
+            path.to_str().expect("UTF-8 media path"),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "nv12",
+            "-",
+        ],
+    )
+    .expect("ffmpeg is needed for the reference frame");
+    assert!(
+        frames[0].pts < Duration::from_millis(100),
+        "first frame at {:?}",
+        frames[0].pts
+    );
+    let ours = sample_bytes(&frames[0]);
+    assert_eq!(ours.len(), theirs.len(), "NV12 sizes");
+    let differing = ours.iter().zip(&theirs).filter(|(a, b)| a != b).count();
+    assert_eq!(differing, 0, "NV12 bytes differing from FFmpeg's");
 }
 
 /// 10-bit HEVC (Main 10) decodes in hardware to P010 (hwmedia with VA-API Main 10, cinevale/hwmedia `vaapi-main10`)
