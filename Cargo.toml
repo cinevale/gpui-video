@@ -13,7 +13,7 @@ publish = false
 lumina-video-core = { git = "https://github.com/cinevale/lumina-video", rev = "9cdb632f45d0dcd90e2374305dde3ce58b6b9d9c" }
 # Our GPUI fork (main after its video-surface and HDR PRs): the element draws frames with `paint_surface`. No default
 # features: the library needs no image decoders or platform.
-gpui = { git = "https://github.com/cinevale/gpui", rev = "06060b5b669d99662ca4434f28e22fdb1b7cf8d5", default-features = false }
+gpui = { git = "https://github.com/cinevale/gpui", rev = "c5ba008d42e6cdf5d39f84b33f93aae3cf6fdc32", default-features = false }
 thiserror = "2"
 # The certificate check of a failed https source (src/network.rs): a TLS handshake against the web's root
 # certificates. Both already built through lumina's network code (rustls with ring, webpki-roots; Apache-2.0/MIT/ISC
@@ -58,19 +58,19 @@ pkg-config = "0.3"
 
 [dev-dependencies]
 # Opens a real window for examples/play.rs: the platform backend (X11 and Wayland on Linux).
-gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "06060b5b669d99662ca4434f28e22fdb1b7cf8d5", default-features = false, features = ["x11", "wayland"] }
+gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "c5ba008d42e6cdf5d39f84b33f93aae3cf6fdc32", default-features = false, features = ["x11", "wayland"] }
 
 # Reads VideoToolbox's CVPixelBuffer planes in tests/hwdec.rs (macOS zero copy). Already built into every macOS
 # gpui-video build, through gpui and lumina, at this version; MIT/Apache-2.0/Zlib.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # The Metal renderer GPUI uses on macOS, drawing offscreen: tests/macos_zero_copy.rs checks VideoToolbox frames show in
 # the right colours. runtime_shaders compiles its shaders at run time, so the tests don't need Xcode's Metal compiler.
-gpui_renderer_metal = { git = "https://github.com/cinevale/gpui", rev = "06060b5b669d99662ca4434f28e22fdb1b7cf8d5", features = ["headless-renderer", "runtime_shaders"] }
+gpui_renderer_metal = { git = "https://github.com/cinevale/gpui", rev = "c5ba008d42e6cdf5d39f84b33f93aae3cf6fdc32", features = ["headless-renderer", "runtime_shaders"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The wgpu renderer GPUI uses on Linux, drawing offscreen: tests check it shows real frames in the right colours.
-gpui_renderer_wgpu = { git = "https://github.com/cinevale/gpui", rev = "06060b5b669d99662ca4434f28e22fdb1b7cf8d5", features = ["headless-renderer"] }
+gpui_renderer_wgpu = { git = "https://github.com/cinevale/gpui", rev = "c5ba008d42e6cdf5d39f84b33f93aae3cf6fdc32", features = ["headless-renderer"] }
 
 # The AGENTS.md section 4 lint floor; allow a lint only per item, with a reason.
 [lints.rust]
