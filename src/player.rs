@@ -148,6 +148,9 @@ pub struct VideoTrack {
     pub title: Option<String>,
 }
 
+/// How far before its target a keyframe seek's first frame may be (a long keyframe interval).
+const KEYFRAME_SLACK: Duration = Duration::from_secs(10);
+
 /// A media player: open a source, control playback, pull frames.
 ///
 /// Threads: lumina's init, decode and audio threads belong to `core`, whose `Drop` stops and joins them; the
@@ -201,6 +204,9 @@ pub struct Player {
     starved: Option<Instant>,
     // Where the last seek goes, until a frame from there arrives: earlier frames are from before it.
     seek_target: Option<Duration>,
+    /// How far before `seek_target` its first frame may be: none for an exact seek, a keyframe interval for a
+    /// keyframe seek.
+    seek_slack: Duration,
     last_frame: Option<VideoFrame>,
     // How the source is opened (headers, checked TLS), for every open of it.
     network: NetworkOptions,
@@ -408,6 +414,10 @@ impl Player {
         self.decoding = Decoding::Hardware;
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "mostly the struct literal naming every field of the player"
+    )]
     fn open_providers(
         source: &Source,
         start: Option<Duration>,
@@ -516,6 +526,7 @@ impl Player {
             starved: None,
             held: None,
             seek_target: None,
+            seek_slack: Duration::ZERO,
             last_frame: None,
             network,
             failure: None,
@@ -606,7 +617,7 @@ impl Player {
             // its clock on that frame (frame_queue.rs:2490-2512): restart it for the next one.
             if let Some(target) = self
                 .seek_target
-                .filter(|&target| frame.pts + Duration::from_millis(1) < target)
+                .filter(|&target| frame.pts + Duration::from_millis(1) + self.seek_slack < target)
             {
                 self.core.scheduler_mut().seek(target);
                 continue;
@@ -737,6 +748,7 @@ impl Player {
         if let Some(position) = self.pending_seek.take() {
             self.core.seek(position);
             self.seek_target = Some(position);
+            self.seek_slack = Duration::ZERO;
             self.subtitles.seek(position);
             self.shown = Some(position);
         }
@@ -828,6 +840,25 @@ impl Player {
         self.starved = None;
         self.core.seek(position);
         self.seek_target = Some(position);
+        self.seek_slack = Duration::ZERO;
+        self.shown = Some(position);
+        self.subtitles.seek(position);
+    }
+
+    /// Seeks to the keyframe at or before `position` and shows it: fast, for scrubbing (the seek bar dragged), not
+    /// exact. [`Player::seek`] on release goes to the exact place.
+    pub fn seek_keyframe(&mut self, position: Duration) {
+        if !self.core.is_initialized() {
+            self.pending_seek = Some(position);
+            return;
+        }
+        self.ended = false;
+        self.held = None;
+        self.clock = None;
+        self.starved = None;
+        self.core.seek_keyframe(position);
+        self.seek_target = Some(position);
+        self.seek_slack = KEYFRAME_SLACK;
         self.shown = Some(position);
         self.subtitles.seek(position);
     }
