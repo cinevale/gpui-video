@@ -482,16 +482,17 @@ fn an_adaptive_streams_qualities_are_listed_and_one_can_be_chosen() {
     std::fs::remove_dir_all(&dir).expect("clean up");
 }
 
-/// Regression: recording an adaptive stream opened its master playlist with `FFmpeg`'s HLS, which read every quality
-/// in turn (over 20 s on a live channel) and wrote them all into the file. Now it records the best quality only.
+/// Recording reads the player's own stream: no second connection (the recorder opened the source again: a live
+/// channel's master playlist with `FFmpeg`'s HLS, over 20 s and every quality written into the file), one picture
+/// stream, the quality playing.
 #[test]
-fn recording_an_adaptive_stream_keeps_one_quality_the_best() {
+fn recording_an_adaptive_stream_reads_the_players_stream() {
     let dir = scratch("record-variants");
     let Some(files) = two_quality_stream(&dir) else {
         eprintln!("SKIPPED: no ffmpeg to make the stream");
         return;
     };
-    let (port, _) = http_server(files);
+    let (port, seen) = http_server(files);
     let mut player = open(
         format!("http://127.0.0.1:{port}/master.m3u8"),
         NetworkOptions::default(),
@@ -508,13 +509,26 @@ fn recording_an_adaptive_stream_keeps_one_quality_the_best() {
         matches!(saved, Some(gpui_video::Recorded::Saved { .. })),
         "{saved:?}"
     );
+    let masters = seen
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|head| {
+            head.first()
+                .is_some_and(|line| line.contains("master.m3u8"))
+        })
+        .count();
+    assert_eq!(
+        masters, 1,
+        "the master playlist fetched once, by the player: the recording added no connection"
+    );
     let Some(out) = run_tool(
         "ffprobe",
         &[
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,width",
+            "stream=codec_type",
             "-of",
             "csv=p=0",
             file.to_str().expect("UTF-8"),
@@ -522,7 +536,10 @@ fn recording_an_adaptive_stream_keeps_one_quality_the_best() {
     ) else {
         return;
     };
-    let streams = String::from_utf8_lossy(&out).trim().to_owned();
-    assert_eq!(streams, "video,640", "one picture, the best quality");
+    assert_eq!(
+        String::from_utf8_lossy(&out).trim(),
+        "video",
+        "one picture stream"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }

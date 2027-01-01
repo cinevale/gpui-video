@@ -232,6 +232,8 @@ pub struct Player {
         allow(dead_code, reason = "reopened on only when switching to CPU frames")
     )]
     demuxer: Arc<dyn DemuxerProvider>,
+    /// The provider lumina plays through (the cache, or a torrent's bytes): a recording reads the source through it.
+    plays_through: Arc<dyn DemuxerProvider>,
     cache: CacheHandle,
     // How the video was opened, kept for a reopen, and the video streams with the one playing, from the probe.
     video: VideoOptions,
@@ -485,6 +487,7 @@ impl Player {
             }
             _ => (None, None, url),
         };
+        let plays_through = Arc::clone(&providers.demuxer);
         let mut core = CorePlayer::with_providers(url.clone(), Arc::new(providers));
         core.init_decoder();
         let probe_cancel = Arc::new(AtomicBool::new(false));
@@ -552,6 +555,7 @@ impl Player {
             failure: None,
             failure_check: None,
             demuxer,
+            plays_through,
             cache,
             video,
             video_tracks: Vec::new(),
@@ -1253,12 +1257,11 @@ impl Player {
     /// [`PlayerError::Record`] for an extension we don't write, or if the previous recording failed.
     pub fn start_recording(&mut self, path: &Path) -> Result<(), PlayerError> {
         self.stop_recording()?;
-        let location = lumina_video_core::ffmpeg_media::input_location(&self.url).into_owned();
         self.recording = Some(Recorder::start(
-            location,
+            self.url.clone(),
+            Arc::clone(&self.plays_through),
             self.position(),
             path,
-            self.network.clone(),
         )?);
         Ok(())
     }
