@@ -108,6 +108,58 @@ fn a_full_range_frame_saves_as_ffmpeg_converts_it() {
     first_frame_matches(YUVJ, bt709_full);
 }
 
+/// macOS hardware decoding gives frames only on the GPU (`VideoToolbox`'s pixel buffer, no CPU copy): a screenshot
+/// reads that buffer back and saves the same picture as software decoding's.
+#[cfg(all(target_os = "macos", feature = "hwdec"))]
+#[test]
+fn a_hardware_decoded_frame_saves_the_same_picture_as_software() {
+    use gpui_video::{Decoding, Source};
+    let first = |decoding| {
+        let mut player =
+            gpui_video::Player::open_with(&Source::Path(media(H264)), None, None, decoding)
+                .expect("valid source");
+        player.set_muted(true);
+        player.play();
+        let frames = poll_until(
+            &mut player,
+            Duration::from_secs(20),
+            "a first frame",
+            |_, f| !f.is_empty(),
+        );
+        frames[0].clone()
+    };
+    let hardware = first(Decoding::HardwareZeroCopy);
+    assert!(
+        hardware.planes().is_none(),
+        "a GPU-only frame, or this tests nothing"
+    );
+    let dir = scratch("hardware");
+    let png = dir.join("shot.png");
+    hardware.save_png(&png).expect("saved");
+    let mut reader = png::Decoder::new(std::io::BufReader::new(
+        std::fs::File::open(&png).expect("written"),
+    ))
+    .read_info()
+    .expect("a PNG");
+    let mut ours = vec![0; reader.output_buffer_size().expect("a size")];
+    reader.next_frame(&mut ours).expect("decodes");
+    let software = first(Decoding::Software).to_rgb().expect("CPU pixels");
+    assert_eq!(ours.len(), software.len());
+    let total: u64 = ours
+        .iter()
+        .zip(&software)
+        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+        .sum();
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "pixel counts are far below 2^52"
+    )]
+    let mean = total as f64 / ours.len() as f64;
+    eprintln!("hardware screenshot against software: mean difference {mean}");
+    assert!(mean < 2.0, "{mean}");
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
 #[test]
 fn a_screenshot_that_cant_be_written_says_so_and_leaves_nothing() {
     let mut player = open_muted(H264);

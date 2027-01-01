@@ -232,6 +232,17 @@ impl VideoFrame {
         cpu.map(|c| c.planes.as_slice())
     }
 
+    /// A CPU copy of a GPU-only frame's planes (macOS: the decoder's `CVPixelBuffer`), for [`VideoFrame::to_rgb`]:
+    /// once per snapshot, never per drawn frame. `None` elsewhere, or when it can't be read.
+    fn read_gpu_planes(&self) -> Option<Vec<Plane>> {
+        #[cfg(target_os = "macos")]
+        return self
+            .io_surface()
+            .and_then(lumina_video_core::video::MacOSGpuSurface::read_planes);
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
     /// The `IOSurface` to draw with no copy (macOS hardware decoding).
     #[cfg(target_os = "macos")]
     #[must_use]
@@ -334,7 +345,13 @@ impl VideoFrame {
                 .flat_map(|&[b, g, r, _]| [r, g, b])
                 .collect());
         }
-        let planes = self.planes().ok_or(ConvertError::NoCpuPixels)?;
+        let read_back;
+        let planes = if let Some(planes) = self.planes() {
+            planes
+        } else {
+            read_back = self.read_gpu_planes().ok_or(ConvertError::NoCpuPixels)?;
+            &read_back
+        };
         let (format, y, cb_cr) = to_cpu_planes(self.format, self.width, self.height, planes)?;
         // Samples on the 8-bit scale: a P010 word is the 10-bit value << 6, so / 256.
         let samples = |bytes: &[u8]| -> Vec<f32> {
