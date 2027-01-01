@@ -1212,6 +1212,18 @@ impl Player {
         self.core.audio_handle().equalizer()
     }
 
+    /// VLC's audio effects on this player's sound: the compressor, stereo widening, volume normalisation (all off:
+    /// the sound untouched). Kept across seeks and track changes.
+    pub fn set_audio_effects(&mut self, effects: crate::AudioEffects) {
+        self.core.audio_handle().set_audio_effects(effects);
+    }
+
+    /// The audio effects on.
+    #[must_use]
+    pub fn audio_effects(&self) -> crate::AudioEffects {
+        self.core.audio_handle().audio_effects()
+    }
+
     /// Plays the sound `delay_ms` later than the picture (earlier when negative; VLC's audio delay), within ±10 s:
     /// later holds the sound back (the picture keeps time), earlier holds the picture back. Kept across seeks.
     pub fn set_audio_delay(&mut self, delay_ms: i64) {

@@ -31,6 +31,7 @@ pub use lumina_video_core::audio::{
     output_devices, preferred_output_device, set_preferred_output_device,
 };
 /// VLC's equalizer: its bands, presets and settings ([`Player::set_equalizer`]).
+pub use lumina_video_core::audio_effects::AudioEffects;
 pub use lumina_video_core::equalizer::{EQ_BANDS, EQ_BANDS_HZ, EQ_MAX_DB, EQ_PRESETS, Equalizer};
 pub use lumina_video_core::media_backend::Deinterlace;
 pub use network::{Failure, FailureKind, NetworkOptions};
