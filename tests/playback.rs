@@ -614,3 +614,28 @@ fn sound_earlier_holds_the_picture_back_by_the_delay() {
         "1 s behind: {without:.2} s without, {with:.2} s with"
     );
 }
+
+#[test]
+fn the_equalizer_reaches_the_sound_and_playback_runs_on_with_it() {
+    let mut player = open_muted(H264);
+    poll_until(&mut player, OPEN, "opened", |p, _| p.duration().is_some());
+    assert_eq!(player.equalizer(), None, "off by default");
+    let rock = gpui_video::EQ_PRESETS
+        .iter()
+        .find(|(name, _)| *name == "Rock")
+        .map(|(_, eq)| *eq)
+        .expect("VLC's Rock preset");
+    player.set_equalizer(Some(rock));
+    assert_eq!(player.equalizer(), Some(rock));
+    player.play();
+    let started = std::time::Instant::now();
+    let frames = poll_until(
+        &mut player,
+        Duration::from_secs(10),
+        "2 s of playing",
+        |_, _| started.elapsed() >= Duration::from_secs(2),
+    );
+    assert!(frames.last().expect("frames").pts >= Duration::from_millis(1500));
+    player.set_equalizer(None);
+    assert_eq!(player.equalizer(), None);
+}

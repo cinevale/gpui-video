@@ -975,6 +975,18 @@ impl Player {
         self.subtitles.text_scale
     }
 
+    /// VLC's equalizer on this player's sound (`None`: off, the sound untouched), values clamped to ±20 dB. A new
+    /// player starts with it off.
+    pub fn set_equalizer(&mut self, equalizer: Option<crate::Equalizer>) {
+        self.core.audio_handle().set_equalizer(equalizer);
+    }
+
+    /// The equalizer's settings, `None` when off.
+    #[must_use]
+    pub fn equalizer(&self) -> Option<crate::Equalizer> {
+        self.core.audio_handle().equalizer()
+    }
+
     /// Plays the sound `delay_ms` later than the picture (earlier when negative; VLC's audio delay), within ±10 s:
     /// later holds the sound back (the picture keeps time), earlier holds the picture back. Kept across seeks.
     pub fn set_audio_delay(&mut self, delay_ms: i64) {
