@@ -167,8 +167,9 @@ fn micros(d: Duration) -> u64 {
 /// The writer thread: copies the audio, video and subtitle packets into `part` from the first video keyframe at or
 /// after `from` (every track shifted to start at zero), each once the playhead has passed it, until stopped or at
 /// the end; then writes the trailer and syncs the file. Returns the length written, or `None` when no keyframe came
-/// (nothing caught). A source that can't seek (a second connection to a live stream: no common clock with what
-/// plays) is recorded as it arrives, from its first keyframe.
+/// (nothing caught). A live stream or a source that can't seek (a second connection: no common clock with what
+/// plays) is recorded as it arrives, from its first keyframe. An HLS master playlist is recorded from its best
+/// quality's own playlist.
 fn remux(
     location: &str,
     from: Duration,
@@ -182,6 +183,7 @@ fn remux(
     // shortcut: a second open of the source, as for subtitles: lumina's demuxer doesn't hand out its packets, so
     // a network source is fetched again. Tee lumina's packets when it can.
     let interrupt = Arc::clone(stop);
+    let location = &quality_to_record(location);
     let options = lumina_video_core::ffmpeg_media::open_dictionary(location, network);
     let mut input = match ffmpeg::format::input_with_interrupt_and_dictionary(
         location,
@@ -205,12 +207,11 @@ fn remux(
         .any(|s| s.parameters().medium() == ffmpeg::media::Type::Video);
     // Seek to the keyframe before `from`, then skip to the one at or after it. A source that can't seek is
     // recorded as it arrives.
-    let paced = if from.is_zero() {
-        true
-    } else {
+    let live = input.duration() <= 0;
+    let paced = starts_at_the_position(live, from.is_zero(), || {
         let target = i64::try_from(from.as_micros()).unwrap_or(i64::MAX) + origin;
         input.seek(target, ..target).is_ok()
-    };
+    });
     let from_us = if paced {
         i64::try_from(from.as_micros()).unwrap_or(i64::MAX)
     } else {
@@ -289,6 +290,32 @@ fn remux(
     Ok(start.map(|start_at| {
         Duration::from_micros(u64::try_from(end.saturating_sub(start_at)).unwrap_or(0))
     }))
+}
+
+/// How long the recorder waits for a master playlist's list of qualities.
+const QUALITIES_DEADLINE: Duration = Duration::from_secs(5);
+
+/// What to open to record `location`: an HLS master playlist's best quality's own playlist (one picture and sound,
+/// opened in a second: `FFmpeg`'s HLS opened every quality in turn, over 20 s on a live channel, and wrote them all),
+/// else `location` itself (also when the qualities can't be read).
+fn quality_to_record(location: &str) -> String {
+    lumina_video_core::network::fetch_variants_within(location, QUALITIES_DEADLINE)
+        .into_iter()
+        .filter(|v| {
+            v.uri
+                .as_deref()
+                .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+        })
+        .max_by_key(|v| v.bitrate)
+        .and_then(|v| v.uri)
+        .unwrap_or_else(|| location.to_owned())
+}
+
+/// Whether the file starts where the press was, paced by the playhead: not on a live stream (this second
+/// connection's clock isn't the player's: it waited until its own clock reached the player's position, so the later
+/// the press, the longer nothing was caught), else from the start, or where a seek there lands.
+fn starts_at_the_position(live: bool, from_start: bool, seek: impl FnOnce() -> bool) -> bool {
+    !live && (from_start || seek())
 }
 
 /// Writes `packet` (at `at` µs) shifted so the file starts at `start_at`; moves `end` to where it ends.
@@ -415,6 +442,33 @@ impl std::fmt::Debug for RecordingFinish {
 
 #[cfg(test)]
 mod tests {
+
+    /// Regression: a live stream was recorded from where the player was, on the recorder's own clock: pressed a minute
+    /// in, it caught nothing for a minute ("Nothing could be recorded").
+    #[test]
+    fn a_live_stream_records_from_its_first_keyframe_not_the_players_position() {
+        assert!(
+            !starts_at_the_position(true, false, || true),
+            "live: as it arrives"
+        );
+        assert!(
+            !starts_at_the_position(true, true, || true),
+            "live from the start too"
+        );
+        assert!(
+            starts_at_the_position(false, false, || true),
+            "a file: from the press"
+        );
+        assert!(
+            !starts_at_the_position(false, false, || false),
+            "a file that can't seek: as it arrives"
+        );
+        assert!(
+            starts_at_the_position(false, true, || false),
+            "a file from the start"
+        );
+    }
+
     use super::*;
 
     #[test]

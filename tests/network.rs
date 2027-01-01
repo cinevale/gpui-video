@@ -481,3 +481,48 @@ fn an_adaptive_streams_qualities_are_listed_and_one_can_be_chosen() {
     ));
     std::fs::remove_dir_all(&dir).expect("clean up");
 }
+
+/// Regression: recording an adaptive stream opened its master playlist with `FFmpeg`'s HLS, which read every quality
+/// in turn (over 20 s on a live channel) and wrote them all into the file. Now it records the best quality only.
+#[test]
+fn recording_an_adaptive_stream_keeps_one_quality_the_best() {
+    let dir = scratch("record-variants");
+    let Some(files) = two_quality_stream(&dir) else {
+        eprintln!("SKIPPED: no ffmpeg to make the stream");
+        return;
+    };
+    let (port, _) = http_server(files);
+    let mut player = open(
+        format!("http://127.0.0.1:{port}/master.m3u8"),
+        NetworkOptions::default(),
+    );
+    player.play();
+    poll_until(&mut player, OPEN, "a frame", |_, frames| !frames.is_empty());
+    let file = dir.join("recording.mkv");
+    player.start_recording(&file).expect("records");
+    poll_until(&mut player, OPEN, "the end", |p, _| {
+        p.state() == State::Ended
+    });
+    let saved = player.stop_recording().expect("finished");
+    assert!(
+        matches!(saved, Some(gpui_video::Recorded::Saved { .. })),
+        "{saved:?}"
+    );
+    let Some(out) = run_tool(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,width",
+            "-of",
+            "csv=p=0",
+            file.to_str().expect("UTF-8"),
+        ],
+    ) else {
+        return;
+    };
+    let streams = String::from_utf8_lossy(&out).trim().to_owned();
+    assert_eq!(streams, "video,640", "one picture, the best quality");
+    std::fs::remove_dir_all(&dir).ok();
+}
