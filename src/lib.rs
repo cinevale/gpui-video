@@ -38,7 +38,7 @@ pub use network::{Failure, FailureKind, NetworkOptions};
 pub use player::Decoding;
 pub use player::{
     CacheState, Chapter, DecodePath, DecodePathInfo, MAX_SUBTITLE_DELAY_MS, MAX_VOLUME, Player,
-    PlayerError, Source, State, VideoOptions, VideoTrack,
+    PlayerError, Source, State, Variant, VideoOptions, VideoTrack,
 };
 pub use record::{RecordError, Recorded, RecordingFinish};
 pub use subtitles::{SubtitleError, SubtitleImage, SubtitleTrack};

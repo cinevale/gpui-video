@@ -387,3 +387,97 @@ fn a_network_source_is_fetched_once_for_picture_sound_and_probe_and_cached() {
     );
     std::fs::remove_dir_all(&dir).expect("clean up");
 }
+
+/// An adaptive stream's two qualities (360p and 180p) as a master playlist, its variants and their segments, or
+/// `None` without ffmpeg.
+fn two_quality_stream(dir: &Path) -> Option<Vec<(String, Vec<u8>)>> {
+    let video = dir.join("v_%v.m3u8");
+    let segments = dir.join("s_%v_%d.ts");
+    run_tool(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=25:duration=4",
+            "-filter_complex",
+            "[0:v]split=2[a][b];[b]scale=320:180[small]",
+            "-map",
+            "[a]",
+            "-map",
+            "[small]",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-b:v:0",
+            "800k",
+            "-b:v:1",
+            "200k",
+            "-f",
+            "hls",
+            "-hls_time",
+            "2",
+            "-hls_playlist_type",
+            "vod",
+            "-master_pl_name",
+            "master.m3u8",
+            "-var_stream_map",
+            "v:0 v:1",
+            "-hls_segment_filename",
+            segments.to_str()?,
+            video.to_str()?,
+        ],
+    )?;
+    let files = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_owned();
+            Some((name, std::fs::read(e.path()).ok()?))
+        })
+        .collect();
+    Some(files)
+}
+
+/// An adaptive stream's qualities are listed best first; one can be chosen, then automatic again, and a quality the
+/// stream hasn't is refused.
+#[test]
+fn an_adaptive_streams_qualities_are_listed_and_one_can_be_chosen() {
+    let dir = scratch("variants");
+    let Some(files) = two_quality_stream(&dir) else {
+        eprintln!("SKIPPED: no ffmpeg to make the stream");
+        return;
+    };
+    let (port, _) = http_server(files);
+    let mut player = open(
+        format!("http://127.0.0.1:{port}/master.m3u8"),
+        NetworkOptions::default(),
+    );
+    player.play();
+    poll_until(&mut player, OPEN, "the qualities", |p, _| {
+        p.variants().len() == 2 && p.active_variant().is_some()
+    });
+    let variants = player.variants();
+    let heights: Vec<_> = variants.iter().map(|v| v.height).collect();
+    assert_eq!(heights, [Some(360), Some(180)], "best first");
+    assert_eq!(player.selected_variant(), None, "automatic to start");
+    let small = variants[1].index;
+    player
+        .select_variant(Some(small))
+        .expect("a quality it has");
+    poll_until(&mut player, OPEN, "the chosen quality", |p, _| {
+        p.selected_variant() == Some(small) && p.active_variant() == Some(small)
+    });
+    player.select_variant(None).expect("automatic");
+    poll_until(&mut player, OPEN, "automatic again", |p, _| {
+        p.selected_variant().is_none()
+    });
+    assert!(matches!(
+        player.select_variant(Some(99)),
+        Err(gpui_video::PlayerError::NoSuchTrack(99))
+    ));
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}

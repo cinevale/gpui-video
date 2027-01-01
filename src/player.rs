@@ -29,6 +29,8 @@ use lumina_video_core::video::{VideoFrame as LuminaFrame, VideoState};
 
 pub use lumina_video_core::decode_path::{DecodePath, DecodePathInfo, DecodePathReason};
 pub use lumina_video_core::media_info::AudioTrack;
+/// One quality of an adaptive (HLS) stream: its index, bitrate and picture size.
+pub use lumina_video_core::media_info::Variant;
 
 use crate::convert::{Colour, ConvertError, VideoFrame};
 use crate::record::{RecordError, Recorder};
@@ -1005,6 +1007,38 @@ impl Player {
             return Err(PlayerError::NoSuchTrack(index));
         }
         self.core.select_audio_track(index);
+        Ok(())
+    }
+
+    /// An adaptive stream's qualities, best first (empty for anything else).
+    #[must_use]
+    pub fn variants(&self) -> Vec<Variant> {
+        self.core.media_info().variants
+    }
+
+    /// The quality chosen by hand, by [`Variant::index`]; `None` while it's chosen from the connection.
+    #[must_use]
+    pub fn selected_variant(&self) -> Option<u32> {
+        self.core.media_info().selected_variant
+    }
+
+    /// The quality playing now, by [`Variant::index`].
+    #[must_use]
+    pub fn active_variant(&self) -> Option<u32> {
+        self.core.media_info().active_variant
+    }
+
+    /// Plays the quality `index` ([`Variant::index`]) from now on, or chooses it from the connection again (`None`).
+    ///
+    /// # Errors
+    /// [`PlayerError::NoSuchTrack`] if the stream has no such quality.
+    pub fn select_variant(&mut self, index: Option<u32>) -> Result<(), PlayerError> {
+        if let Some(index) = index
+            && !self.variants().iter().any(|v| v.index == index)
+        {
+            return Err(PlayerError::NoSuchTrack(index));
+        }
+        self.core.select_variant(index);
         Ok(())
     }
 
