@@ -173,6 +173,8 @@ pub struct Player {
     end: Option<Duration>,
     // Asked before lumina had a decoder to act on; applied once it has one.
     pending_play: bool,
+    // A speed asked for before lumina had its decode and audio threads, which would drop it: applied once they run.
+    pending_speed: Option<f32>,
     pending_seek: Option<Duration>,
     // How frames are decoded and handed out, so a zero-copy player can switch to CPU frames.
     #[cfg(feature = "hwdec")]
@@ -392,7 +394,7 @@ impl Player {
         self.core = CorePlayer::with_providers(self.url.clone(), Arc::new(providers));
         self.core.init_decoder();
         // shortcut: the chosen audio track goes back to the default; carry it over if users switch mid-film often.
-        self.core.set_speed(speed);
+        self.pending_speed = Some(speed);
         self.core.set_volume(volume);
         self.core.set_muted(muted);
         // Applied once the new player has opened (see `poll_at`), as for a seek or play before opening.
@@ -499,6 +501,7 @@ impl Player {
             start: start.filter(|s| !s.is_zero()),
             end,
             pending_play: false,
+            pending_speed: None,
             pending_seek: None,
             #[cfg(feature = "hwdec")]
             decoding,
@@ -723,6 +726,9 @@ impl Player {
     }
 
     fn on_opened(&mut self) {
+        if let Some(speed) = self.pending_speed.take() {
+            self.core.set_speed(speed);
+        }
         if let Some(start) = self.start.take() {
             self.pending_seek.get_or_insert(start);
         }
@@ -834,14 +840,19 @@ impl Player {
         }
         self.clock = None;
         self.starved = None;
-        self.core.set_speed(speed);
+        if self.core.is_initialized() {
+            self.core.set_speed(speed);
+        } else {
+            // lumina has no threads to give it to yet (CorePlayer::set_speed would drop it): see `on_opened`.
+            self.pending_speed = Some(speed);
+        }
         Ok(())
     }
 
-    /// The current playback speed.
+    /// The current playback speed (the one asked for, while opening).
     #[must_use]
     pub fn speed(&self) -> f32 {
-        self.core.speed()
+        self.pending_speed.unwrap_or_else(|| self.core.speed())
     }
 
     /// Sets the volume, 0 to [`MAX_VOLUME`] (higher values are taken as the most): 100 is the source's own level,

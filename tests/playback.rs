@@ -639,3 +639,27 @@ fn the_equalizer_reaches_the_sound_and_playback_runs_on_with_it() {
     player.set_equalizer(None);
     assert_eq!(player.equalizer(), None);
 }
+
+/// Regression: a speed set while the player was still opening (the app reopening a video on another audio device at
+/// 4x) was dropped by lumina, which has no threads to give it to yet: playback ran at 1x while the app showed 4x.
+#[test]
+fn a_speed_set_while_opening_is_kept_once_open() {
+    let mut player = open_muted(H264);
+    player.set_speed(4.0).expect("a valid speed");
+    assert!((player.speed() - 4.0).abs() < f32::EPSILON, "said at once");
+    player.play();
+    poll_until(&mut player, OPEN, "the first frame", |_, frames| {
+        !frames.is_empty()
+    });
+    assert!((player.speed() - 4.0).abs() < f32::EPSILON, "and once open");
+    let (from, started) = (player.position(), std::time::Instant::now());
+    poll_until(
+        &mut player,
+        Duration::from_secs(10),
+        "2 s of playing",
+        |_, _| started.elapsed() >= Duration::from_secs(2),
+    );
+    let rate = (player.position() - from).as_secs_f64() / started.elapsed().as_secs_f64();
+    eprintln!("played at {rate:.2}x");
+    assert!(rate > 3.0, "played at {rate:.2}x, not 4x");
+}
