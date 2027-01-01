@@ -543,3 +543,130 @@ fn recording_an_adaptive_stream_reads_the_players_stream() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Four seconds in two qualities with the sound in two renditions of its own (English and French), as files to serve.
+fn sound_renditions_stream(dir: &Path) -> Option<Vec<(String, Vec<u8>)>> {
+    let video = dir.join("v_%v.m3u8");
+    let segments = dir.join("s_%v_%d.ts");
+    let (video, segments) = (video.to_str()?, segments.to_str()?);
+    let made = run_tool(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000:duration=4",
+            "-filter_complex",
+            "[0:v]split=2[a][b];[b]scale=160:90[small]",
+            "-map",
+            "[a]",
+            "-map",
+            "[small]",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-b:v:0",
+            "600k",
+            "-b:v:1",
+            "200k",
+            "-c:a",
+            "aac",
+            "-f",
+            "hls",
+            "-hls_time",
+            "2",
+            "-hls_playlist_type",
+            "vod",
+            "-master_pl_name",
+            "master.m3u8",
+            "-var_stream_map",
+            "a:0,agroup:aud,language:en,name:English,default:yes a:1,agroup:aud,language:fr,name:French \
+             v:0,agroup:aud v:1,agroup:aud",
+            "-hls_segment_filename",
+            segments,
+            video,
+        ],
+    );
+    made?;
+    let files = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            Some((
+                e.file_name().to_str()?.to_owned(),
+                std::fs::read(e.path()).ok()?,
+            ))
+        })
+        .collect();
+    Some(files)
+}
+
+/// A stream whose sound is in renditions of its own (English and French): the recording, read from the player's
+/// stream, holds the picture and both sound tracks, each with sound in it.
+#[test]
+fn recording_a_stream_with_sound_renditions_keeps_every_language() {
+    let dir = scratch("record-renditions");
+    let Some(files) = sound_renditions_stream(&dir) else {
+        eprintln!("SKIPPED: no ffmpeg to make the stream");
+        return;
+    };
+    let (port, _) = http_server(files);
+    let mut player = open(
+        format!("http://127.0.0.1:{port}/master.m3u8"),
+        NetworkOptions::default(),
+    );
+    player.play();
+    poll_until(&mut player, OPEN, "a frame", |_, frames| !frames.is_empty());
+    let file = dir.join("recording.mkv");
+    player.start_recording(&file).expect("records");
+    poll_until(&mut player, OPEN, "the end", |p, _| {
+        p.state() == State::Ended
+    });
+    let saved = player.stop_recording().expect("finished");
+    assert!(
+        matches!(saved, Some(gpui_video::Recorded::Saved { .. })),
+        "{saved:?}"
+    );
+    let Some(out) = run_tool(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-count_packets",
+            "-show_entries",
+            "stream=codec_type,nb_read_packets",
+            "-of",
+            "csv=p=0",
+            file.to_str().expect("UTF-8"),
+        ],
+    ) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&out);
+    let streams: Vec<&str> = text.lines().collect();
+    assert_eq!(streams.len(), 3, "a picture and two sound tracks: {text}");
+    assert!(streams[0].starts_with("video,"), "{text}");
+    for line in &streams[1..] {
+        let packets: u32 = line
+            .strip_prefix("audio,")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        assert!(packets > 20, "each sound track holds sound: {text}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
