@@ -975,6 +975,20 @@ impl Player {
         self.subtitles.text_scale
     }
 
+    /// Plays the sound `delay_ms` later than the picture (earlier when negative; VLC's audio delay), within ±10 s:
+    /// later holds the sound back (the picture keeps time), earlier holds the picture back. Kept across seeks.
+    pub fn set_audio_delay(&mut self, delay_ms: i64) {
+        self.core
+            .audio_handle()
+            .set_user_delay_us(delay_ms.saturating_mul(1000));
+    }
+
+    /// The audio delay, in milliseconds.
+    #[must_use]
+    pub fn audio_delay(&self) -> i64 {
+        self.core.audio_handle().user_delay_us() / 1000
+    }
+
     /// The subtitle delay, in milliseconds.
     #[must_use]
     pub fn subtitle_delay(&self) -> i64 {

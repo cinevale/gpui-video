@@ -569,3 +569,48 @@ fn volume_goes_above_full_up_to_the_most() {
     assert_eq!(player.volume(), gpui_video::MAX_VOLUME);
     assert_eq!(gpui_video::MAX_VOLUME, 200);
 }
+
+/// How far the picture shown is ahead of the time played, once settled (about zero without a delay), with an audio
+/// delay of `delay_ms`.
+fn picture_lead(delay_ms: i64) -> f64 {
+    let mut player = open_muted(H264);
+    poll_until(&mut player, OPEN, "opened", |p, _| p.duration().is_some());
+    player.set_audio_delay(delay_ms);
+    assert_eq!(player.audio_delay(), delay_ms);
+    player.play();
+    poll_until(&mut player, OPEN, "the first frame", |_, frames| {
+        !frames.is_empty()
+    });
+    let started = std::time::Instant::now();
+    let frames = poll_until(
+        &mut player,
+        Duration::from_secs(10),
+        "4 s of playing",
+        |_, _| started.elapsed() >= Duration::from_secs(4),
+    );
+    let shown = frames.last().expect("frames while playing").pts;
+    let lead = shown.as_secs_f64() - started.elapsed().as_secs_f64();
+    eprintln!("audio delay {delay_ms} ms: the picture {lead:+.3} s ahead of the time played");
+    lead
+}
+
+#[test]
+fn sound_later_holds_the_sound_back_and_the_picture_keeps_time() {
+    // The sound waits 2 s (silence first): the picture plays on in real time, never stalled by it. Alternate runs
+    // without the delay measure the baseline.
+    let (without, with) = (picture_lead(0), picture_lead(2000));
+    assert!(
+        (with - without).abs() < 0.25,
+        "the picture kept time: {without:.2} s without, {with:.2} s with"
+    );
+}
+
+#[test]
+fn sound_earlier_holds_the_picture_back_by_the_delay() {
+    let (without, with) = (picture_lead(0), picture_lead(-1000));
+    let moved = with - without;
+    assert!(
+        (-1.25..-0.75).contains(&moved),
+        "1 s behind: {without:.2} s without, {with:.2} s with"
+    );
+}
