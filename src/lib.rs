@@ -23,8 +23,8 @@ pub mod torrent;
 
 pub use convert::{ScreenshotError, VideoFrame};
 pub use element::VideoView;
-/// VLC's Adjust Image, for [`VideoView::set_picture_adjust`].
-pub use gpui::PictureAdjust;
+/// VLC's Adjust Image, Sharpen and Transform, for [`VideoView::set_picture_adjust`].
+pub use gpui::{PictureAdjust, PictureTransform};
 /// The audio output devices as (stable id, name), and the one new players open on (`None`: the system's default; a
 /// device that's gone falls back to it). A player already open keeps its device: reopen to switch.
 pub use lumina_video_core::audio::{

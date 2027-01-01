@@ -248,7 +248,7 @@ impl Render for VideoView {
                 move |bounds, (), window, _| {
                     let Some(frame) = frame else { return };
                     let size = match &frame {
-                        Picture::Surface(surface) => surface.size(),
+                        Picture::Surface(surface) => turned(surface.size(), adjust.transform),
                         Picture::Image(image) => image.size(0),
                     };
                     let (shown, whole) = layout(bounds, size, crop, aspect);
@@ -432,6 +432,16 @@ fn layout(
         size: size(px(w * sx), px(h * sy)),
     };
     (shown, whole)
+}
+
+/// A frame's size as drawn: sides swapped by a quarter turn or a diagonal mirror (the shader turns the picture inside
+/// the box it's given).
+fn turned(frame: Size<DevicePixels>, transform: gpui::PictureTransform) -> Size<DevicePixels> {
+    if transform.swaps_sides() {
+        size(frame.height, frame.width)
+    } else {
+        frame
+    }
 }
 
 /// A width:height shape that can be used: finite and positive.
@@ -624,6 +634,14 @@ mod tests {
             close(whole, rect(-213.333, 40.0, 1706.667, 640.0)),
             "{whole:?}"
         );
+        // A quarter turn fits the frame standing up: a 9:16 box in the middle.
+        let standing = turned(hd, gpui::PictureTransform::Rotate90);
+        let (shown, whole) = layout(window, standing, None, None);
+        let width = 720.0 * 9.0 / 16.0;
+        assert!(
+            close(shown, rect((1280.0 - width) / 2.0, 0.0, width, 720.0)) && close(whole, shown)
+        );
+        assert_eq!(turned(hd, gpui::PictureTransform::FlipHorizontal), hd);
         // Bad shapes are ignored rather than dividing by zero.
         assert_eq!(shape(Some(0.0)), None);
         assert_eq!(shape(Some(f32::NAN)), None);
