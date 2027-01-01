@@ -133,6 +133,17 @@ pub struct VideoOptions {
     pub deinterlace: lumina_video_core::media_backend::Deinterlace,
 }
 
+/// One of the source's programs (VLC's Playback ▸ Program): a channel of an MPEG-TS recording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    /// From 1, in the container's order.
+    pub number: usize,
+    /// Its video stream ([`VideoTrack::index`]), if it has one.
+    pub video: Option<usize>,
+    /// Its sound streams, by container index (an [`AudioTrack::id`](lumina_video_core::media_info::AudioTrack)).
+    pub audio: Vec<usize>,
+}
+
 /// One of the source's video streams (most files have one; some have angles or a preview).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoTrack {
@@ -225,6 +236,8 @@ pub struct Player {
     // How the video was opened, kept for a reopen, and the video streams with the one playing, from the probe.
     video: VideoOptions,
     video_tracks: Vec<VideoTrack>,
+    /// The source's programs, when it has several.
+    programs: Vec<Program>,
     video_track: Option<usize>,
 }
 
@@ -353,6 +366,13 @@ impl Player {
     #[must_use]
     pub fn video_tracks(&self) -> &[VideoTrack] {
         &self.video_tracks
+    }
+
+    /// The source's programs (an MPEG-TS recording of several channels), once read; empty with one or none. To play
+    /// one, open again with its video ([`VideoOptions::stream`]): its sound comes with it.
+    #[must_use]
+    pub fn programs(&self) -> &[Program] {
+        &self.programs
     }
 
     /// The video stream playing ([`VideoTrack::index`]), once read.
@@ -535,6 +555,7 @@ impl Player {
             cache,
             video,
             video_tracks: Vec::new(),
+            programs: Vec::new(),
             video_track: None,
         })
     }
@@ -775,6 +796,7 @@ impl Player {
             .unwrap_or_default();
         self.has_sound = probe.has_sound;
         self.video_tracks = probe.video_tracks;
+        self.programs = probe.programs;
         self.video_track = probe.video_track;
         self.colour = Some(probe.colour.map_or(Colour::guess(height), |info| {
             Colour::from_lumina(&info, height)
@@ -1356,6 +1378,7 @@ struct Probe {
     colour: Option<ColourInfo>,
     video_tracks: Vec<VideoTrack>,
     video_track: Option<usize>,
+    programs: Vec<Program>,
     /// Whether the container has an audio stream; `None` when it couldn't be read.
     has_sound: Option<bool>,
     subtitles: Vec<(SubtitleTrack, usize)>,
@@ -1404,10 +1427,39 @@ fn probe(
             })
             .collect(),
         video_track: video.map(|s| s.index),
+        programs: programs_of(info),
         has_sound: Some(info.best(StreamKind::Audio).is_some()),
         subtitles: crate::subtitles::embedded_tracks(info),
         beside,
     }
+}
+
+/// A source's programs (VLC's Playback ▸ Program), when it has more than one: an MPEG-TS recording carrying several
+/// channels. An adaptive stream's variants aren't programs here (they have bitrates; see [`Player::variants`]).
+fn programs_of(info: &lumina_video_core::media_backend::ContainerInfo) -> Vec<Program> {
+    if info.programs.len() < 2 || info.programs.iter().any(|p| p.bit_rate > 0) {
+        return Vec::new();
+    }
+    let kind_of = |i: &usize| info.streams.get(*i).map(|s| s.kind);
+    info.programs
+        .iter()
+        .enumerate()
+        .map(|(n, p)| Program {
+            number: n + 1,
+            video: p
+                .streams
+                .iter()
+                .copied()
+                .find(|i| kind_of(i) == Some(StreamKind::Video)),
+            audio: p
+                .streams
+                .iter()
+                .copied()
+                .filter(|i| kind_of(i) == Some(StreamKind::Audio))
+                .collect(),
+        })
+        .filter(|p| p.video.is_some() || !p.audio.is_empty())
+        .collect()
 }
 
 /// The furthest subtitles can be moved: ten minutes either way.
