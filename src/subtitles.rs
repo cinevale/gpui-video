@@ -90,13 +90,93 @@ enum Origin {
     Captions(u32),
 }
 
-/// How captions look: a white line on a dark box at the bottom, as TV captions.
+/// The captions' script: `FFmpeg`'s plain-text one (its `Default` style is replaced by the [`SubtitleStyle`]).
 const CAPTION_HEADER: &str = "[Script Info]\nScriptType: v4.00+\nPlayResX: 384\nPlayResY: 288\n\
 ScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
 OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, \
-Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,sans-serif,16,&H00FFFFFF,&H00FFFFFF,\
-&H00000000,&H40000000,0,0,0,0,100,100,0,0,3,2,0,2,10,10,12,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, \
-MarginL, MarginR, MarginV, Effect, Text\n";
+Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,16,&Hffffff,&Hffffff,&H0,&H0,0,0,0,0,\
+100,100,0,0,1,1,0,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, \
+Effect, Text\n";
+
+/// How plain text subtitles look (VLC's subtitle options): SRT, `WebVTT` and closed captions, not ASS/SSA tracks,
+/// which carry their own styling (as mpv leaves them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleStyle {
+    /// A font family the system has (`sans-serif`, `serif`, `monospace`, or a name).
+    pub font: String,
+    /// The text's colour, red, green and blue.
+    pub colour: (u8, u8, u8),
+    /// A dark box behind the text instead of an outline around it.
+    pub boxed: bool,
+    /// How far above the bottom the text sits, in percent of the picture's height (at most 50).
+    pub raise: u8,
+}
+
+impl Default for SubtitleStyle {
+    /// White sans-serif text with a black outline at the bottom: `FFmpeg`'s style for plain text.
+    fn default() -> Self {
+        Self {
+            font: "sans-serif".into(),
+            colour: (255, 255, 255),
+            boxed: false,
+            raise: 0,
+        }
+    }
+}
+
+impl SubtitleStyle {
+    /// `header` (a plain-text track's ASS script header) with its `Default` style made this one.
+    fn apply(&self, header: &[u8]) -> Vec<u8> {
+        let text = String::from_utf8_lossy(header);
+        let play_res_y: u32 = text
+            .lines()
+            .find_map(|l| l.strip_prefix("PlayResY:"))
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&h| h > 0)
+            .unwrap_or(288);
+        // No comma, line break or control character from the name can reach the script.
+        let font: String = self
+            .font
+            .chars()
+            .filter(|c| *c != ',' && !c.is_control())
+            .take(64)
+            .collect();
+        let font = if font.trim().is_empty() {
+            "sans-serif".into()
+        } else {
+            font
+        };
+        let (r, g, b) = self.colour;
+        let colour = format!("&H00{b:02X}{g:02X}{r:02X}");
+        // A box: BorderStyle 3, drawn in the outline colour (62 % opaque black); else a 1 px black outline.
+        let (border, outline_colour, outline) = if self.boxed {
+            (3, "&H60000000", 2)
+        } else {
+            (1, "&H00000000", 1)
+        };
+        let margin = 10 + u32::from(self.raise.min(50)) * play_res_y / 100;
+        let style = format!(
+            "Style: Default,{font},16,{colour},{colour},{outline_colour},&H80000000,0,0,0,0,100,100,0,0,{border},\
+             {outline},0,2,10,10,{margin},1"
+        );
+        let mut out = String::with_capacity(text.len() + style.len());
+        let mut replaced = false;
+        for line in text.lines() {
+            if line.starts_with("Style: Default,") {
+                out.push_str(&style);
+                replaced = true;
+            } else {
+                out.push_str(line);
+            }
+            out.push('\n');
+        }
+        if !replaced {
+            // No Default style (unusual for plain text): the header as it was.
+            return header.to_vec();
+        }
+        out.into_bytes()
+    }
+}
 /// A caption shows at most this long without a change.
 const CAPTION_MS: i64 = 15_000;
 
@@ -202,6 +282,8 @@ pub(crate) struct Subtitles {
     pub(crate) network: crate::network::NetworkOptions,
     /// Text subtitles' size, times their styled size.
     pub(crate) text_scale: f64,
+    /// How plain text subtitles look.
+    pub(crate) style: SubtitleStyle,
     /// Repaints counted to look for closed captions every 30th, until found.
     caption_look: u32,
 }
@@ -215,6 +297,7 @@ impl Subtitles {
             error: None,
             network: crate::network::NetworkOptions::default(),
             text_scale: 1.0,
+            style: SubtitleStyle::default(),
             caption_look: 0,
         }
     }
@@ -344,7 +427,31 @@ impl Subtitles {
         self.error = None;
         self.selected = id;
         if let Some(origin) = origin {
-            self.active = Some(Active::start(origin, source, position, &self.network)?);
+            self.active = Some(Active::start(
+                origin,
+                source,
+                position,
+                &self.network,
+                &self.style,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Plain text subtitles look as `style` says from now on; the track showing starts again from `position` to be
+    /// drawn that way.
+    pub(crate) fn set_style(
+        &mut self,
+        style: SubtitleStyle,
+        source: &str,
+        position: Duration,
+    ) -> Result<(), SubtitleError> {
+        if style == self.style {
+            return Ok(());
+        }
+        self.style = style;
+        if self.active.is_some() {
+            self.select(self.selected, source, position)?;
         }
         Ok(())
     }
@@ -387,7 +494,8 @@ impl Subtitles {
 /// What the reader thread sends.
 enum Cue {
     /// The ASS script header, first, for a text track.
-    Header(Vec<u8>),
+    /// `plain`: not ASS/SSA, so drawn in the [`SubtitleStyle`].
+    Header { header: Vec<u8>, plain: bool },
     /// A text event: a Matroska-style ASS line, from `start_ms` for `duration_ms`.
     Text {
         start_ms: i64,
@@ -413,6 +521,8 @@ struct Active {
     reader: Option<Reader>,
     /// The caption drawn now, and how many have been (libass's event numbers).
     caption: (Option<String>, usize),
+    /// How a plain text track looks.
+    style: SubtitleStyle,
     ass: Option<Ass>,
     // Text events by start and text, so cues read again after a seek aren't drawn twice.
     seen: HashSet<(i64, String)>,
@@ -428,6 +538,7 @@ impl Active {
         source: &str,
         position: Duration,
         network: &crate::network::NetworkOptions,
+        style: &SubtitleStyle,
     ) -> Result<Self, SubtitleError> {
         let (location, stream) = match origin {
             Origin::Embedded(stream) => (
@@ -436,11 +547,12 @@ impl Active {
             ),
             Origin::File(path) => (path.to_string_lossy().into_owned(), None),
             Origin::Captions(_) => {
-                let ass = Ass::new(CAPTION_HEADER.as_bytes())
+                let ass = Ass::new(&style.apply(CAPTION_HEADER.as_bytes()))
                     .ok_or_else(|| SubtitleError::Read("libass couldn't start".into()))?;
                 return Ok(Self {
                     reader: None,
                     caption: (None, 0),
+                    style: style.clone(),
                     ass: Some(ass),
                     seen: HashSet::new(),
                     pictures: Vec::new(),
@@ -451,6 +563,7 @@ impl Active {
         Ok(Self {
             reader: Some(Reader::spawn(location, stream, position, network.clone())?),
             caption: (None, 0),
+            style: style.clone(),
             ass: None,
             seen: HashSet::new(),
             pictures: Vec::new(),
@@ -481,7 +594,12 @@ impl Active {
                 None | Some(Err(TryRecvError::Empty | TryRecvError::Disconnected)) => return Ok(()),
             };
             match cue {
-                Cue::Header(header) => {
+                Cue::Header { header, plain } => {
+                    let header = if plain {
+                        self.style.apply(&header)
+                    } else {
+                        header
+                    };
                     self.ass = Some(
                         Ass::new(&header)
                             .ok_or_else(|| SubtitleError::Read("libass couldn't start".into()))?,
@@ -757,7 +875,12 @@ fn read(
         0
     };
     if let Some(header) = ff::subtitle_header(&decoder) {
-        cues.send(Cue::Header(header)).map_err(|_| "player gone")?;
+        let plain = !matches!(
+            decoder.id(),
+            ffmpeg::codec::Id::ASS | ffmpeg::codec::Id::SSA
+        );
+        cues.send(Cue::Header { header, plain })
+            .map_err(|_| "player gone")?;
     }
     // From the start there's nothing to seek to (and a seek there can skip a .sup file's first segment).
     let mut pending = Some(position).filter(|p| !p.is_zero());
@@ -983,6 +1106,7 @@ mod tests {
                 thread: None,
             }),
             caption: (None, 0),
+            style: SubtitleStyle::default(),
             ass: None,
             seen: HashSet::new(),
             pictures: Vec::new(),

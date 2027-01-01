@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{H264, MKV, media, poll_until, run_tool};
-use gpui_video::{Player, PlayerError, Source, SubtitleError, SubtitleImage};
+use gpui_video::{Player, PlayerError, Source, SubtitleError, SubtitleImage, SubtitleStyle};
 
 const OPEN: Duration = Duration::from_secs(20);
 /// The size the subtitles are drawn for in these tests: a 1280x720 window.
@@ -653,4 +653,67 @@ fn closed_captions_in_the_video_are_listed_and_shown() {
         "white text at the bottom: {white} px at {height}"
     );
     std::fs::remove_dir_all(dir).ok();
+}
+
+/// A subtitle style (VLC's font, colour, background and position) draws plain text tracks its way, at once; an ASS
+/// track keeps its own styling, as mpv leaves it.
+#[test]
+fn a_style_draws_plain_text_its_way_and_leaves_ass_tracks_alone() {
+    let path = media(MKV);
+    let mut player = open(&path);
+    poll_until(&mut player, OPEN, "the tracks", |p, _| {
+        p.subtitle_tracks().len() == 2
+    });
+    let Some(cues) = common::ffprobe_cues(&path, "s:0") else {
+        return;
+    };
+    let cyan = SubtitleStyle {
+        font: "serif".into(),
+        colour: (0, 255, 255),
+        boxed: true,
+        raise: 30,
+    };
+    player.set_subtitle_style(cyan.clone()).expect("styled");
+    assert_eq!(player.subtitle_style(), &cyan);
+    let seen = shown_while_playing(&mut player, secs(cues[0].0 + 1.0));
+    let shown = seen
+        .iter()
+        .rev()
+        .find_map(|(_, i)| i.clone())
+        .expect("a subtitle");
+    let (count, height) = colour_and_height(&shown, [255, 255, 0]);
+    assert!(
+        count > 500 && height < 0.75,
+        "cyan text raised: {count} px at {height}"
+    );
+    // The box: dark, see-through pixels around the text.
+    let boxed = shown
+        .bgra
+        .chunks(4)
+        .filter(|p| p[..3].iter().all(|&c| c < 30) && (60..220).contains(&p[3]))
+        .count();
+    assert!(boxed > 2_000, "a box behind the text: {boxed} px");
+
+    let ass = player.subtitle_tracks()[1].id;
+    player.select_subtitle_track(Some(ass)).expect("listed");
+    player.seek(Duration::ZERO);
+    let Some(ass_cues) = common::ffprobe_cues(&path, "s:1") else {
+        return;
+    };
+    let seen = shown_while_playing(&mut player, secs(ass_cues[0].0 + 1.0));
+    let shown = seen
+        .iter()
+        .rev()
+        .find_map(|(_, i)| i.clone())
+        .expect("a subtitle");
+    let (yellow, top) = colour_and_height(&shown, [0, 255, 255]);
+    assert!(
+        yellow > 500 && top < 0.25,
+        "the ASS track's own yellow at the top: {yellow} px at {top}"
+    );
+    assert_eq!(
+        colour_and_height(&shown, [255, 255, 0]).0,
+        0,
+        "no cyan on the ASS track"
+    );
 }

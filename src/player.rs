@@ -34,7 +34,7 @@ pub use lumina_video_core::media_info::Variant;
 
 use crate::convert::{Colour, ConvertError, VideoFrame};
 use crate::record::{RecordError, Recorder};
-use crate::subtitles::{SubtitleError, SubtitleImage, SubtitleTrack, Subtitles};
+use crate::subtitles::{SubtitleError, SubtitleImage, SubtitleStyle, SubtitleTrack, Subtitles};
 
 /// Lowest and highest playback speed lumina accepts.
 pub const SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.25..=4.0;
@@ -1123,6 +1123,22 @@ impl Player {
         if scale.is_finite() {
             self.subtitles.text_scale = scale.clamp(0.25, 4.0);
         }
+    }
+
+    /// How plain text subtitles look (SRT, `WebVTT`, closed captions; ASS/SSA keep their own styling). The track
+    /// showing is read again from the current position to be drawn that way.
+    ///
+    /// # Errors
+    /// [`PlayerError::Subtitle`] if the track showing can't be read again (it's then off).
+    pub fn set_subtitle_style(&mut self, style: SubtitleStyle) -> Result<(), PlayerError> {
+        let position = self.position();
+        Ok(self.subtitles.set_style(style, &self.url, position)?)
+    }
+
+    /// How plain text subtitles look.
+    #[must_use]
+    pub fn subtitle_style(&self) -> &SubtitleStyle {
+        &self.subtitles.style
     }
 
     /// The text subtitles' size, times their styled size.
