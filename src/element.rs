@@ -67,6 +67,7 @@ pub struct VideoView {
     // Width:height shapes for cropping and for the picture's aspect, like the C++ player's crop and aspect menus.
     crop: Option<f32>,
     aspect: Option<f32>,
+    adjust: gpui::PictureAdjust,
     // The subtitle shown, and the GPUI image made of it.
     subtitle: Option<(SubtitleImage, Arc<RenderImage>)>,
     // The size the picture was last painted at, in device pixels: what subtitles are rendered for. Written by the
@@ -86,6 +87,7 @@ impl VideoView {
             stats: Stats::default(),
             crop: None,
             aspect: None,
+            adjust: gpui::PictureAdjust::NONE,
             subtitle: None,
             display: Rc::default(),
         }
@@ -101,6 +103,18 @@ impl VideoView {
     /// `video-aspect-override`; `None` (or an unusable number) keeps the picture's own. Call `cx.notify()` after.
     pub fn set_aspect(&mut self, shape: Option<f32>) {
         self.aspect = self::shape(shape);
+    }
+
+    /// Adjusts the picture as it's drawn (VLC's Adjust Image: brightness, contrast, saturation, hue, gamma), on the
+    /// GPU. Frames drawn as images (RGBA sources, rare) aren't adjusted. Call `cx.notify()` after.
+    pub fn set_picture_adjust(&mut self, adjust: gpui::PictureAdjust) {
+        self.adjust = adjust.clamped();
+    }
+
+    /// The picture's adjustment.
+    #[must_use]
+    pub fn picture_adjust(&self) -> gpui::PictureAdjust {
+        self.adjust
     }
 
     /// The player, to read its state.
@@ -227,7 +241,7 @@ impl Render for VideoView {
         let frame = self.frame.clone();
         let subtitle = self.subtitle.clone();
         let display = Rc::clone(&self.display);
-        let (crop, aspect) = (self.crop, self.aspect);
+        let (crop, aspect, adjust) = (self.crop, self.aspect, self.adjust);
         div().size_full().bg(gpui::black()).child(
             canvas(
                 |_, _, _| {},
@@ -243,7 +257,7 @@ impl Render for VideoView {
                         Picture::Surface(surface) => window.with_content_mask(
                             Some(ContentMask { bounds: shown }),
                             |window| {
-                                window.paint_surface(whole, surface);
+                                window.paint_adjusted_surface(whole, surface, adjust);
                             },
                         ),
                         Picture::Image(image) => {

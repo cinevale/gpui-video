@@ -23,6 +23,8 @@ pub mod torrent;
 
 pub use convert::{ScreenshotError, VideoFrame};
 pub use element::VideoView;
+/// VLC's Adjust Image, for [`VideoView::set_picture_adjust`].
+pub use gpui::PictureAdjust;
 /// The audio output devices as (stable id, name), and the one new players open on (`None`: the system's default; a
 /// device that's gone falls back to it). A player already open keeps its device: reopen to switch.
 pub use lumina_video_core::audio::{
@@ -30,12 +32,13 @@ pub use lumina_video_core::audio::{
 };
 /// VLC's equalizer: its bands, presets and settings ([`Player::set_equalizer`]).
 pub use lumina_video_core::equalizer::{EQ_BANDS, EQ_BANDS_HZ, EQ_MAX_DB, EQ_PRESETS, Equalizer};
+pub use lumina_video_core::media_backend::Deinterlace;
 pub use network::{Failure, FailureKind, NetworkOptions};
 #[cfg(feature = "hwdec")]
 pub use player::Decoding;
 pub use player::{
     CacheState, Chapter, DecodePath, DecodePathInfo, MAX_SUBTITLE_DELAY_MS, MAX_VOLUME, Player,
-    PlayerError, Source, State,
+    PlayerError, Source, State, VideoOptions, VideoTrack,
 };
 pub use record::{RecordError, Recorded, RecordingFinish};
 pub use subtitles::{SubtitleError, SubtitleImage, SubtitleTrack};

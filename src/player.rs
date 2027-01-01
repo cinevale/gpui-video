@@ -121,6 +121,31 @@ pub enum State {
     Failed(String),
 }
 
+/// How a player's video is opened: which video stream (VLC's Video Track) and whether it's deinterlaced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoOptions {
+    /// The video stream, by its index in the container ([`VideoTrack::index`]); `None`, or one that isn't a video
+    /// stream there, plays the best.
+    pub stream: Option<usize>,
+    /// VLC's Deinterlace: off, auto (frames flagged interlaced) or on. Deinterlacing decodes in software.
+    pub deinterlace: lumina_video_core::media_backend::Deinterlace,
+}
+
+/// One of the source's video streams (most files have one; some have angles or a preview).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoTrack {
+    /// Its index in the container: give it to [`VideoOptions::stream`] to open with it.
+    pub index: usize,
+    /// Its size in pixels.
+    pub width: u32,
+    pub height: u32,
+    /// `FFmpeg`'s codec name (`h264`, `hevc`...).
+    pub codec: String,
+    /// Language tag and title, as the file says them.
+    pub language: Option<String>,
+    pub title: Option<String>,
+}
+
 /// A media player: open a source, control playback, pull frames.
 ///
 /// Threads: lumina's init, decode and audio threads belong to `core`, whose `Drop` stops and joins them; the
@@ -187,6 +212,10 @@ pub struct Player {
     )]
     demuxer: Arc<dyn DemuxerProvider>,
     cache: CacheHandle,
+    // How the video was opened, kept for a reopen, and the video streams with the one playing, from the probe.
+    video: VideoOptions,
+    video_tracks: Vec<VideoTrack>,
+    video_track: Option<usize>,
 }
 
 impl Player {
@@ -275,12 +304,57 @@ impl Player {
         network: NetworkOptions,
         cushion: Duration,
     ) -> Result<Self, PlayerError> {
-        let providers = match decoding {
+        Self::open_with_video(
+            source,
+            start,
+            end,
+            decoding,
+            network,
+            cushion,
+            VideoOptions::default(),
+        )
+    }
+
+    /// As [`Player::open_with_network`], with the video stream and deinterlacing `video` asks for.
+    ///
+    /// # Errors
+    /// As [`Player::open`].
+    #[cfg(feature = "hwdec")]
+    pub fn open_with_video(
+        source: &Source,
+        start: Option<Duration>,
+        end: Option<Duration>,
+        decoding: Decoding,
+        network: NetworkOptions,
+        cushion: Duration,
+        video: VideoOptions,
+    ) -> Result<Self, PlayerError> {
+        let mut providers = match decoding {
             Decoding::Software => ffmpeg_media::providers(),
             Decoding::Hardware => default_providers().unwrap_or_else(ffmpeg_media::providers),
             Decoding::HardwareZeroCopy => zero_copy_providers(),
         };
+        providers.video_stream = video.stream;
+        providers.deinterlace = video.deinterlace;
         Self::open_providers(source, start, end, providers, decoding, network, cushion)
+    }
+
+    /// The source's video streams, once read (empty until then).
+    #[must_use]
+    pub fn video_tracks(&self) -> &[VideoTrack] {
+        &self.video_tracks
+    }
+
+    /// The video stream playing ([`VideoTrack::index`]), once read.
+    #[must_use]
+    pub fn video_track(&self) -> Option<usize> {
+        self.video_track
+    }
+
+    /// How the video was opened.
+    #[must_use]
+    pub fn video_options(&self) -> VideoOptions {
+        self.video
     }
 
     /// How this player decodes, as opened or after [`Player::use_cpu_frames`].
@@ -305,6 +379,8 @@ impl Player {
         let mut providers = default_providers().unwrap_or_else(ffmpeg_media::providers);
         // The same cache: nothing is fetched again.
         providers.demuxer = Arc::clone(&self.demuxer);
+        providers.video_stream = self.video.stream;
+        providers.deinterlace = self.video.deinterlace;
         #[cfg(feature = "torrents")]
         let providers = {
             let mut providers = providers;
@@ -344,6 +420,11 @@ impl Player {
         }
         let url = source_url(source)?;
         let mut providers = providers;
+        // The video stream and deinterlacing ride on the providers lumina opens with.
+        let video = VideoOptions {
+            stream: providers.video_stream,
+            deinterlace: providers.deinterlace,
+        };
         // A network source is cached for every demuxer (lumina's G2 cache), opened with the network options; a
         // file is opened directly; a torrent's byte source replaces it below.
         let caching = ffmpeg_media::caching_provider(
@@ -389,7 +470,15 @@ impl Player {
         // (player.rs:230) leaves audio_thread None (:263), which play/pause/seek/tracks/speed drive (:593-1017).
         let probe = std::thread::Builder::new()
             .name("gpui-video probe".into())
-            .spawn(move || probe(&probe_url, file.as_deref(), &*probe_demuxer, cancel))
+            .spawn(move || {
+                probe(
+                    &probe_url,
+                    file.as_deref(),
+                    &*probe_demuxer,
+                    cancel,
+                    video.stream,
+                )
+            })
             .ok();
         Ok(Self {
             core,
@@ -428,6 +517,9 @@ impl Player {
             failure_check: None,
             demuxer,
             cache,
+            video,
+            video_tracks: Vec::new(),
+            video_track: None,
         })
     }
 
@@ -662,6 +754,8 @@ impl Player {
             .and_then(|probe| probe.join().ok())
             .unwrap_or_default();
         self.has_sound = probe.has_sound;
+        self.video_tracks = probe.video_tracks;
+        self.video_track = probe.video_track;
         self.colour = Some(probe.colour.map_or(Colour::guess(height), |info| {
             Colour::from_lumina(&info, height)
         }));
@@ -1151,6 +1245,8 @@ fn source_url(source: &Source) -> Result<String, PlayerError> {
 #[derive(Default)]
 struct Probe {
     colour: Option<ColourInfo>,
+    video_tracks: Vec<VideoTrack>,
+    video_track: Option<usize>,
     /// Whether the container has an audio stream; `None` when it couldn't be read.
     has_sound: Option<bool>,
     subtitles: Vec<(SubtitleTrack, usize)>,
@@ -1172,6 +1268,7 @@ fn probe(
     file: Option<&Path>,
     provider: &dyn DemuxerProvider,
     cancel: Arc<AtomicBool>,
+    video_stream: Option<usize>,
 ) -> Probe {
     let beside = file.map_or_else(Vec::new, crate::subtitles::beside);
     // Through the player's cache: a network source isn't fetched again for it.
@@ -1182,10 +1279,22 @@ fn probe(
         };
     };
     let info = demuxer.info();
+    // The stream lumina plays: the one asked for, as it chooses.
+    let video = lumina_video_core::media_decoder::chosen_video_stream(info, video_stream);
     Probe {
-        colour: info
-            .best(StreamKind::Video)
-            .and_then(lumina_video_core::ffmpeg_media::stream_colour),
+        colour: video.and_then(lumina_video_core::ffmpeg_media::stream_colour),
+        video_tracks: info
+            .streams_of(StreamKind::Video)
+            .map(|s| VideoTrack {
+                index: s.index,
+                width: s.width,
+                height: s.height,
+                codec: s.codec.clone(),
+                language: s.language.clone(),
+                title: s.title.clone(),
+            })
+            .collect(),
+        video_track: video.map(|s| s.index),
         has_sound: Some(info.best(StreamKind::Audio).is_some()),
         subtitles: crate::subtitles::embedded_tracks(info),
         beside,

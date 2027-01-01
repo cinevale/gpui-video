@@ -355,6 +355,16 @@ pub fn scene(
     width: u32,
     height: u32,
 ) -> (gpui::Scene, gpui::Size<gpui::DevicePixels>) {
+    scene_adjusted(surface, width, height, gpui::PictureAdjust::NONE)
+}
+
+/// As [`scene`], with the picture adjusted.
+pub fn scene_adjusted(
+    surface: gpui::VideoSurface,
+    width: u32,
+    height: u32,
+    adjust: gpui::PictureAdjust,
+) -> (gpui::Scene, gpui::Size<gpui::DevicePixels>) {
     use gpui::{Bounds, ContentMask, DevicePixels, PaintSurface, Point, ScaledPixels, Scene, Size};
     #[allow(clippy::cast_precision_loss, reason = "video sizes are exact in f32")]
     let bounds = Bounds {
@@ -370,6 +380,7 @@ pub fn scene(
         bounds,
         content_mask: ContentMask { bounds },
         surface,
+        adjust,
     });
     scene.finish();
     let size = Size {
