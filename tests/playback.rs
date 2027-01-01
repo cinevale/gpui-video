@@ -659,7 +659,8 @@ fn a_speed_set_while_opening_is_kept_once_open() {
         "2 s of playing",
         |_, _| started.elapsed() >= Duration::from_secs(2),
     );
-    let rate = player.position().saturating_sub(from).as_secs_f64() / started.elapsed().as_secs_f64();
+    let rate =
+        player.position().saturating_sub(from).as_secs_f64() / started.elapsed().as_secs_f64();
     eprintln!("played at {rate:.2}x");
     assert!(rate > 3.0, "played at {rate:.2}x, not 4x");
 }
