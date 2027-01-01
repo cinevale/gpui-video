@@ -86,6 +86,25 @@ enum Origin {
     Embedded(usize),
     /// A file of its own.
     File(PathBuf),
+    /// Closed captions in the video, which lumina reads from the video packets: its subtitle track with this index.
+    Captions(u32),
+}
+
+/// How captions look: a white line on a dark box at the bottom, as TV captions.
+const CAPTION_HEADER: &str = "[Script Info]\nScriptType: v4.00+\nPlayResX: 384\nPlayResY: 288\n\
+ScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
+OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, \
+Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,sans-serif,16,&H00FFFFFF,&H00FFFFFF,\
+&H00000000,&H40000000,0,0,0,0,100,100,0,0,3,2,0,2,10,10,12,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, \
+MarginL, MarginR, MarginV, Effect, Text\n";
+/// A caption shows at most this long without a change.
+const CAPTION_MS: i64 = 15_000;
+
+/// A caption's text as an ASS event's text: line breaks as `\N`, no override blocks or escapes from the stream.
+fn caption_event_text(text: &str) -> String {
+    text.replace(['{', '}'], "")
+        .replace('\\', "/")
+        .replace('\n', "\\N")
 }
 
 /// The source's subtitle tracks as lumina's demuxer lists them, with their stream indexes.
@@ -183,6 +202,8 @@ pub(crate) struct Subtitles {
     pub(crate) network: crate::network::NetworkOptions,
     /// Text subtitles' size, times their styled size.
     pub(crate) text_scale: f64,
+    /// Repaints counted to look for closed captions every 30th, until found.
+    caption_look: u32,
 }
 
 impl Subtitles {
@@ -194,7 +215,14 @@ impl Subtitles {
             error: None,
             network: crate::network::NetworkOptions::default(),
             text_scale: 1.0,
+            caption_look: 0,
         }
+    }
+
+    /// Whether to ask lumina for closed captions on this repaint: every 30th, until they're found.
+    pub(crate) fn look_for_captions(&mut self) -> bool {
+        self.caption_look = self.caption_look.wrapping_add(1);
+        self.caption_look % 30 == 1 && !self.has_captions()
     }
 
     /// Adds the source's tracks and the files beside it, once probed, and picks one as mpv would without a
@@ -221,6 +249,38 @@ impl Subtitles {
                 .iter()
                 .find(|(t, _)| t.default || t.forced)
                 .map(|(t, _)| t.id)
+        })
+    }
+
+    /// Lists the video's closed captions (lumina found some, as its subtitle track `lumina`), once.
+    pub(crate) fn found_captions(&mut self, lumina: u32) {
+        if !self.has_captions() {
+            let track = SubtitleTrack {
+                id: 0,
+                language: None,
+                title: Some("Closed captions".into()),
+                codec: Some("eia_608".into()),
+                bitmap: false,
+                default: false,
+                forced: false,
+                file: None,
+            };
+            self.push(track, Origin::Captions(lumina));
+        }
+    }
+
+    pub(crate) fn has_captions(&self) -> bool {
+        self.tracks
+            .iter()
+            .any(|(_, o)| matches!(o, Origin::Captions(_)))
+    }
+
+    /// lumina's subtitle track to decode: the captions while they're shown.
+    pub(crate) fn lumina_track(&self) -> Option<u32> {
+        let id = self.selected?;
+        self.tracks.iter().find_map(|(t, o)| match o {
+            Origin::Captions(lumina) if t.id == id => Some(*lumina),
+            _ => None,
         })
     }
 
@@ -296,14 +356,19 @@ impl Subtitles {
         }
     }
 
-    /// The subtitle showing at `position`, for a video shown at `display` pixels and stored at `video` pixels.
+    /// The subtitle showing at `position`, for a video shown at `display` pixels and stored at `video` pixels;
+    /// `caption` gives the closed caption showing at a position, for the captions track.
     pub(crate) fn image(
         &mut self,
         position: Duration,
         display: (u32, u32),
         video: (u32, u32),
+        caption: impl FnOnce(Duration) -> Option<String>,
     ) -> Option<SubtitleImage> {
         let active = self.active.as_mut()?;
+        if active.reader.is_none() {
+            active.show_caption(caption(position), position);
+        }
         if let Err(e) = active.take_cues(position) {
             self.error = Some(e);
         }
@@ -344,7 +409,10 @@ struct Picture {
 
 /// The track being shown: its reader, and what has been decoded so far.
 struct Active {
-    reader: Reader,
+    /// `None` for the captions, which lumina decodes.
+    reader: Option<Reader>,
+    /// The caption drawn now, and how many have been (libass's event numbers).
+    caption: (Option<String>, usize),
     ass: Option<Ass>,
     // Text events by start and text, so cues read again after a seek aren't drawn twice.
     seen: HashSet<(i64, String)>,
@@ -367,9 +435,22 @@ impl Active {
                 Some(stream),
             ),
             Origin::File(path) => (path.to_string_lossy().into_owned(), None),
+            Origin::Captions(_) => {
+                let ass = Ass::new(CAPTION_HEADER.as_bytes())
+                    .ok_or_else(|| SubtitleError::Read("libass couldn't start".into()))?;
+                return Ok(Self {
+                    reader: None,
+                    caption: (None, 0),
+                    ass: Some(ass),
+                    seen: HashSet::new(),
+                    pictures: Vec::new(),
+                    drawn: None,
+                });
+            }
         };
         Ok(Self {
-            reader: Reader::spawn(location, stream, position, network.clone())?,
+            reader: Some(Reader::spawn(location, stream, position, network.clone())?),
+            caption: (None, 0),
             ass: None,
             seen: HashSet::new(),
             pictures: Vec::new(),
@@ -378,21 +459,26 @@ impl Active {
     }
 
     fn seek(&mut self, position: Duration) {
-        self.reader.seek(position);
+        if let Some(reader) = &mut self.reader {
+            reader.seek(position);
+        }
         // Bitmap cues are read again from the new place; text events stay in libass (deduplicated).
         self.pictures.clear();
     }
 
     /// Takes what the reader decoded so far, and tells it where playback is.
     fn take_cues(&mut self, position: Duration) -> Result<(), SubtitleError> {
-        self.reader.playhead.store(
+        let Some(reader) = &self.reader else {
+            return Ok(());
+        };
+        reader.playhead.store(
             u64::try_from(position.as_micros()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
         loop {
-            let cue = match self.reader.cues.try_recv() {
-                Ok(cue) => cue,
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return Ok(()),
+            let cue = match self.reader.as_ref().map(|r| r.cues.try_recv()) {
+                Some(Ok(cue)) => cue,
+                None | Some(Err(TryRecvError::Empty | TryRecvError::Disconnected)) => return Ok(()),
             };
             match cue {
                 Cue::Header(header) => {
@@ -410,6 +496,29 @@ impl Active {
                 Cue::Failed(why) => return Err(SubtitleError::Read(why)),
             }
         }
+    }
+
+    /// The closed caption showing now: a change replaces the one drawn.
+    fn show_caption(&mut self, text: Option<String>, position: Duration) {
+        if text == self.caption.0 {
+            return;
+        }
+        let Some(ass) = self.ass.as_mut() else {
+            return;
+        };
+        ass.clear_events();
+        if let Some(text) = &text {
+            self.caption.1 += 1;
+            let now = i64::try_from(position.as_millis()).unwrap_or(i64::MAX);
+            let line = format!(
+                "{},0,Default,,0,0,0,,{}",
+                self.caption.1,
+                caption_event_text(text)
+            );
+            ass.add_event(line.as_bytes(), now, CAPTION_MS);
+        }
+        self.caption.0 = text;
+        self.drawn = None;
     }
 
     fn add_text(&mut self, start_ms: i64, duration_ms: i64, line: &str) {
@@ -866,13 +975,14 @@ mod tests {
         drop(cue_tx);
         let (seeks, _) = sync_channel(1);
         let mut active = Active {
-            reader: Reader {
+            reader: Some(Reader {
                 cues,
                 seeks,
                 playhead: Arc::new(AtomicU64::new(0)),
                 stop: Arc::new(AtomicBool::new(false)),
                 thread: None,
-            },
+            }),
+            caption: (None, 0),
             ass: None,
             seen: HashSet::new(),
             pictures: Vec::new(),

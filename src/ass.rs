@@ -59,6 +59,7 @@ unsafe extern "C" {
     );
     fn ass_new_track(library: *mut AssLibrary) -> *mut AssTrack;
     fn ass_free_track(track: *mut AssTrack);
+    fn ass_flush_events(track: *mut AssTrack);
     fn ass_process_codec_private(track: *mut AssTrack, data: *const c_char, size: c_int);
     fn ass_process_chunk(
         track: *mut AssTrack,
@@ -156,6 +157,12 @@ impl Ass {
                 duration_ms,
             );
         }
+    }
+
+    /// Drops every event (a live caption replacing the one showing).
+    pub fn clear_events(&mut self) {
+        // SAFETY: the track is live; libass frees its events and keeps the track.
+        unsafe { ass_flush_events(self.track.as_ptr()) };
     }
 
     /// How much larger (or smaller) the text is drawn than the track styles it: 1 as written.

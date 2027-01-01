@@ -1061,7 +1061,11 @@ impl Player {
     /// # Errors
     /// [`PlayerError::Subtitle`] if there's no such track or its reader can't start.
     pub fn select_subtitle_track(&mut self, id: Option<u32>) -> Result<(), PlayerError> {
-        Ok(self.subtitles.select(id, &self.url, self.position())?)
+        self.subtitles.select(id, &self.url, self.position())?;
+        // lumina decodes the captions only while they're shown.
+        self.core
+            .select_subtitle_track(self.subtitles.lumina_track());
+        Ok(())
     }
 
     /// Adds a subtitle file (SRT, ASS/SSA, `WebVTT`, PGS `.sup`...) as a track and shows it (mpv's `sub-add` with
@@ -1091,7 +1095,20 @@ impl Player {
         }
         let video = self.dimensions().unwrap_or(display);
         let at = shifted(self.position(), self.subtitle_delay);
-        self.subtitles.image(at, display, video)
+        // Closed captions show up in the video once playing; lumina lists them.
+        if self.subtitles.look_for_captions()
+            && let Some(track) = self
+                .core
+                .media_info()
+                .subtitle_tracks
+                .iter()
+                .find(|t| t.codec.as_deref() == Some("eia_608"))
+        {
+            self.subtitles.found_captions(track.index);
+        }
+        let core = &self.core;
+        self.subtitles
+            .image(at, display, video, |p| core.embedded_subtitle_at(p))
     }
 
     /// Shows subtitles `delay_ms` later than their times (earlier when negative; VLC's subtitle delay), within

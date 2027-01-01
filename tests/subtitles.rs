@@ -514,3 +514,143 @@ fn a_larger_text_size_draws_the_text_larger_at_once() {
     drop(player);
     std::fs::remove_dir_all(&dir).expect("clean up");
 }
+
+/// A CEA-608 byte with its odd parity bit.
+fn odd(b: u8) -> u8 {
+    if b.count_ones() % 2 == 0 { b | 0x80 } else { b }
+}
+
+/// An H.264 SEI NAL carrying one pair of CEA-608 bytes (ATSC A/53 user data), as live channels send captions.
+fn caption_sei(a: u8, b: u8) -> Vec<u8> {
+    let t35 = [
+        0xB5, 0x00, 0x31, b'G', b'A', b'9', b'4', 0x03, 0x41, 0xFF, 0xFC, a, b, 0xFF,
+    ];
+    let mut nal = vec![
+        0,
+        0,
+        0,
+        1,
+        0x06,
+        4,
+        u8::try_from(t35.len()).expect("a short message"),
+    ];
+    nal.extend_from_slice(&t35);
+    nal.push(0x80);
+    nal
+}
+
+/// 6 s of MPEG-TS video (25 fps, no B-frames) with captions in it: "HI" shown from frame 6 (0.24 s) to 75 (3 s).
+fn captioned(dir: &Path) -> Option<PathBuf> {
+    let raw = dir.join("plain.h264");
+    let raw_arg = raw.to_str()?;
+    run_tool(
+        "ffmpeg",
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=320x240:r=25:d=6",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-g",
+            "25",
+            "-x264-params",
+            "aud=1",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "h264",
+            raw_arg,
+        ],
+    )?;
+    let data = std::fs::read(&raw).ok()?;
+    let mut starts: Vec<usize> = (0..data.len().saturating_sub(4))
+        .filter(|&i| data[i..i + 4] == [0, 0, 1, 9])
+        .map(|i| if i > 0 && data[i - 1] == 0 { i - 1 } else { i })
+        .collect();
+    starts.push(data.len());
+    let mut out = Vec::new();
+    for (k, w) in starts.windows(2).enumerate() {
+        let pair = match k {
+            0 | 1 => (0x14, 0x20),
+            2 | 3 => (0x14, 0x2E),
+            4 => (b'H', b'I'),
+            5 | 6 => (0x14, 0x2F),
+            75 | 76 => (0x14, 0x2C),
+            _ => (0, 0),
+        };
+        let unit = &data[w[0]..w[1]];
+        let split = unit.iter().position(|&b| b == 9).map_or(0, |p| p + 2);
+        out.extend_from_slice(&unit[..split]);
+        out.extend_from_slice(&caption_sei(odd(pair.0), odd(pair.1)));
+        out.extend_from_slice(&unit[split..]);
+    }
+    let with = dir.join("cc.h264");
+    std::fs::write(&with, out).ok()?;
+    let ts = dir.join("cc.ts");
+    run_tool(
+        "ffmpeg",
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-r",
+            "25",
+            "-f",
+            "h264",
+            "-i",
+            with.to_str()?,
+            "-c",
+            "copy",
+            ts.to_str()?,
+        ],
+    )?;
+    Some(ts)
+}
+
+/// Live channels carry their captions inside the video (CEA-608): they're listed as a track once they show up,
+/// and drawn while that track is chosen, in their times.
+#[test]
+fn closed_captions_in_the_video_are_listed_and_shown() {
+    let dir = scratch("captions");
+    let Some(ts) = captioned(&dir) else { return };
+    let mut player = open(&ts);
+    player.play();
+    let deadline = std::time::Instant::now() + OPEN;
+    let id = loop {
+        player.poll().expect("frames convert");
+        let _ = player.subtitle(DISPLAY);
+        if let Some(t) = player
+            .subtitle_tracks()
+            .into_iter()
+            .find(|t| t.codec.as_deref() == Some("eia_608"))
+        {
+            break t.id;
+        }
+        assert!(std::time::Instant::now() < deadline, "no captions track");
+        std::thread::sleep(Duration::from_millis(4));
+    };
+    assert_eq!(
+        player.selected_subtitle_track(),
+        None,
+        "captions aren't shown until chosen"
+    );
+    player.select_subtitle_track(Some(id)).expect("chosen");
+    player.seek(Duration::ZERO);
+    let seen = shown_while_playing(&mut player, secs(5.0));
+    check_timing(&seen, &[(0.24, 3.0)]);
+    let shown = seen.iter().find_map(|(_, i)| i.clone()).expect("a caption");
+    let (white, height) = colour_and_height(&shown, [255, 255, 255]);
+    assert!(
+        white > 200 && height > 0.75,
+        "white text at the bottom: {white} px at {height}"
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
