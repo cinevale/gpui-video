@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -213,6 +214,9 @@ pub struct Player {
     // Since when playback has had no frame to show and the decoder isn't at the end: past `STALL`, the player is
     // paused for cache (lumina's Linux decoder never says so, see `state`).
     starved: Option<Instant>,
+    // Since when lumina has reported a short read-ahead or a stalled audio clock without a break: it reports blips of
+    // a few milliseconds during normal playback, which only count as buffering once they last `STALL`.
+    lagging: Cell<Option<Instant>>,
     // Where the last seek goes, until a frame from there arrives: earlier frames are from before it.
     seek_target: Option<Duration>,
     /// How far before `seek_target` its first frame may be: none for an exact seek, a keyframe interval for a
@@ -547,6 +551,7 @@ impl Player {
             clock: None,
             has_sound: None,
             starved: None,
+            lagging: Cell::new(None),
             held: None,
             seek_target: None,
             seek_slack: Duration::ZERO,
@@ -981,7 +986,8 @@ impl Player {
     /// Where playback stands.
     ///
     /// [`State::Buffering`] is mpv's `paused-for-cache`: playing, but with no frame to show for [`STALL`] (the
-    /// decoder is waiting for data), or with lumina reporting a short read-ahead or a stalled audio clock. lumina's
+    /// decoder is waiting for data), or with lumina reporting a short read-ahead or a stalled audio clock for
+    /// [`STALL`] without a break. lumina's
     /// Linux decoder never enters `Buffering` and always reports 100 % (`MediaVideoDecoder` keeps the default
     /// `buffering_percent`, video.rs:1210), so the frame queue running dry is what we watch.
     #[must_use]
@@ -1001,8 +1007,8 @@ impl Player {
                 }
             }
             VideoState::Playing { .. } | VideoState::Buffering { .. } => {
-                if self.core.buffering_percent() < 100
-                    || self.core.is_audio_stall()
+                let lagging = self.core.buffering_percent() < 100 || self.core.is_audio_stall();
+                if lasted(lagging, &self.lagging, Instant::now())
                     || self.starved.is_some_and(|since| since.elapsed() >= STALL)
                 {
                     State::Buffering
@@ -1490,9 +1496,35 @@ fn shifted(position: Duration, delay_ms: i64) -> Duration {
     }
 }
 
+/// Whether `on` has held for [`STALL`] without a break by `now`; `since` keeps when it started.
+fn lasted(on: bool, since: &Cell<Option<Instant>>, now: Instant) -> bool {
+    if !on {
+        since.set(None);
+        return false;
+    }
+    let start = since.get().unwrap_or(now);
+    since.set(Some(start));
+    now.saturating_duration_since(start) >= STALL
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// lumina's read-ahead and audio-clock blips of a few milliseconds aren't buffering; one that lasts is, and ends
+    /// at once.
+    #[test]
+    fn only_a_lag_that_lasts_is_buffering() {
+        let since = Cell::new(None);
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        assert!(!lasted(true, &since, at(0)));
+        assert!(!lasted(true, &since, at(499)));
+        assert!(!lasted(false, &since, at(510)), "a blip ends");
+        assert!(!lasted(true, &since, at(520)), "a new one waits again");
+        assert!(lasted(true, &since, at(1_020)));
+        assert!(!lasted(false, &since, at(1_030)), "playing again at once");
+    }
 
     #[test]
     fn a_source_probed_silent_is_timed_by_our_clock() {
