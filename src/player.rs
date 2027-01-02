@@ -128,7 +128,8 @@ pub enum State {
     Failed(String),
 }
 
-/// How a player's video is opened: which video stream (VLC's Video Track) and whether it's deinterlaced.
+/// What's fixed when a player opens: which video stream (VLC's Video Track), whether it's deinterlaced, and how the
+/// sound's channels reach the device (VLC's Mix Mode). Changing one means opening again.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VideoOptions {
     /// The video stream, by its index in the container ([`VideoTrack::index`]); `None`, or one that isn't a video
@@ -136,6 +137,9 @@ pub struct VideoOptions {
     pub stream: Option<usize>,
     /// VLC's Deinterlace: off, auto (frames flagged interlaced) or on. Deinterlacing decodes in software.
     pub deinterlace: lumina_video_core::media_backend::Deinterlace,
+    /// VLC's Mix Mode: stereo (the default), the source's own channels, binaural for headphones, or 5.1 / 7.1 when
+    /// the device takes them ([`Player::available_mix_modes`]).
+    pub mix: crate::MixMode,
 }
 
 /// One of the source's programs (VLC's Playback ▸ Program): a channel of an MPEG-TS recording.
@@ -308,6 +312,7 @@ impl Player {
             Decoding::Software,
             network,
             cushion,
+            crate::MixMode::default(),
         )
     }
 
@@ -358,7 +363,7 @@ impl Player {
         )
     }
 
-    /// As [`Player::open_with_network`], with the video stream and deinterlacing `video` asks for.
+    /// As [`Player::open_with_network`], with the video stream, deinterlacing and mix mode `video` asks for.
     ///
     /// # Errors
     /// As [`Player::open`].
@@ -379,7 +384,9 @@ impl Player {
         };
         providers.video_stream = video.stream;
         providers.deinterlace = video.deinterlace;
-        Self::open_providers(source, start, end, providers, decoding, network, cushion)
+        Self::open_providers(
+            source, start, end, providers, decoding, network, cushion, video.mix,
+        )
     }
 
     /// The source's video streams, once read (empty until then).
@@ -426,6 +433,13 @@ impl Player {
         let position = self.position();
         let playing = self.pending_play || self.state() == State::Playing;
         let (speed, volume, muted) = (self.speed(), self.volume(), self.muted());
+        // The rest the listener set, on the old player's handle: the new one starts without them.
+        let (equalizer, effects, stereo, delay) = (
+            self.equalizer(),
+            self.audio_effects(),
+            self.stereo_mode(),
+            self.audio_delay(),
+        );
         let mut providers = default_providers().unwrap_or_else(ffmpeg_media::providers);
         // The same cache: nothing is fetched again.
         providers.demuxer = Arc::clone(&self.demuxer);
@@ -440,11 +454,16 @@ impl Player {
             providers
         };
         self.core = CorePlayer::with_providers(self.url.clone(), Arc::new(providers));
+        self.core.set_audio_output(audio_output(self.video.mix));
         self.core.init_decoder();
         // shortcut: the chosen audio track goes back to the default; carry it over if users switch mid-film often.
         self.pending_speed = Some(speed);
         self.core.set_volume(volume);
         self.core.set_muted(muted);
+        self.set_equalizer(equalizer);
+        self.set_audio_effects(effects);
+        self.set_stereo_mode(stereo);
+        self.set_audio_delay(delay);
         // Applied once the new player has opened (see `poll_at`), as for a seek or play before opening.
         self.pending_seek = Some(position);
         self.pending_play = playing;
@@ -458,6 +477,10 @@ impl Player {
         clippy::too_many_lines,
         reason = "mostly the struct literal naming every field of the player"
     )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the public opens' arguments, passed through once"
+    )]
     fn open_providers(
         source: &Source,
         start: Option<Duration>,
@@ -466,6 +489,7 @@ impl Player {
         #[cfg(feature = "hwdec")] decoding: Decoding,
         network: NetworkOptions,
         cushion: Duration,
+        mix: crate::MixMode,
     ) -> Result<Self, PlayerError> {
         if let (Some(s), Some(e)) = (start, end)
             && e <= s
@@ -474,10 +498,11 @@ impl Player {
         }
         let url = source_url(source)?;
         let mut providers = providers;
-        // The video stream and deinterlacing ride on the providers lumina opens with.
+        // The video stream and deinterlacing ride on the providers lumina opens with; the mix on its audio output.
         let video = VideoOptions {
             stream: providers.video_stream,
             deinterlace: providers.deinterlace,
+            mix,
         };
         // A network source is cached for every demuxer (lumina's G2 cache), opened with the network options; a
         // file is opened directly; a torrent's byte source replaces it below.
@@ -507,6 +532,7 @@ impl Player {
         };
         let plays_through = Arc::clone(&providers.demuxer);
         let mut core = CorePlayer::with_providers(url.clone(), Arc::new(providers));
+        core.set_audio_output(audio_output(mix));
         core.init_decoder();
         let probe_cancel = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&probe_cancel);
@@ -1408,6 +1434,41 @@ impl Player {
         self.core.audio_handle().audio_effects()
     }
 
+    /// The mix modes this device can use: Original, Stereo and Binaural always; 5.1 and 7.1 when it takes that many
+    /// channels (known once the sound has started; before that, the first three).
+    #[must_use]
+    pub fn available_mix_modes(&self) -> Vec<crate::MixMode> {
+        lumina_video_core::audio_mix::available_mix_modes(
+            self.core.audio_handle().device_channels().unwrap_or(2),
+        )
+    }
+
+    /// How many channels the sound reaches the device with (2 for binaural), once it has started.
+    #[must_use]
+    pub fn audio_channels_out(&self) -> Option<u32> {
+        let handle = self.core.audio_handle();
+        (handle.is_available() && handle.channels() > 0).then(|| handle.channels())
+    }
+
+    /// How many channels the sound is decoded to before the device: the same as [`Player::audio_channels_out`], or 6
+    /// or 8 folded to 2 with binaural; once it has started.
+    #[must_use]
+    pub fn audio_channels_decoded(&self) -> Option<u16> {
+        self.core.audio_handle().decoded_channels()
+    }
+
+    /// Which channel each speaker plays for stereo sound (VLC's stereo mode: stereo, mono, left, right, reversed),
+    /// from the next audio buffer; a bitstream passed to a receiver is left alone. Kept across seeks and track changes.
+    pub fn set_stereo_mode(&mut self, mode: crate::StereoMode) {
+        self.core.audio_handle().set_stereo_mode(mode);
+    }
+
+    /// The stereo mode.
+    #[must_use]
+    pub fn stereo_mode(&self) -> crate::StereoMode {
+        self.core.audio_handle().stereo_mode()
+    }
+
     /// Plays the sound `delay_ms` later than the picture (earlier when negative; VLC's audio delay), within ±10 s:
     /// later holds the sound back (the picture keeps time), earlier holds the picture back. Kept across seeks.
     pub fn set_audio_delay(&mut self, delay_ms: i64) {
@@ -1655,6 +1716,14 @@ fn programs_of(info: &lumina_video_core::media_backend::ContainerInfo) -> Vec<Pr
         })
         .filter(|p| p.video.is_some() || !p.audio.is_empty())
         .collect()
+}
+
+/// lumina's audio output for a player opened with `mix`: as its default (stereo layouts, no passthrough) otherwise.
+fn audio_output(mix: crate::MixMode) -> lumina_video_core::audio_passthrough::AudioOutputCaps {
+    lumina_video_core::audio_passthrough::AudioOutputCaps {
+        mix,
+        ..Default::default()
+    }
 }
 
 /// The furthest subtitles can be moved: ten minutes either way.
