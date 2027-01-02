@@ -223,6 +223,14 @@ pub struct Player {
     /// keyframe seek.
     seek_slack: Duration,
     last_frame: Option<VideoFrame>,
+    // The pts of the last frame handed out and the gap to the one before it (two frames in a row, 1 ms to 1 s apart):
+    // a frame's length for stepping back, measured rather than taken from the container.
+    last_pts: Option<Duration>,
+    frame_gap: Option<Duration>,
+    // A step back under way (the frame it started from, the frame length used, the retries so far), and how the
+    // last one ended, for the app to read once.
+    step_back: Option<StepBackTry>,
+    step_back_result: Option<StepBack>,
     // How the source is opened (headers, checked TLS), for every open of it.
     network: NetworkOptions,
     // Why the source failed, once known; while an https failure's certificate is checked (`failure_check`, joined
@@ -556,6 +564,10 @@ impl Player {
             seek_target: None,
             seek_slack: Duration::ZERO,
             last_frame: None,
+            last_pts: None,
+            frame_gap: None,
+            step_back: None,
+            step_back_result: None,
             network,
             failure: None,
             failure_check: None,
@@ -664,6 +676,27 @@ impl Player {
             self.ended = true;
             return Ok(None);
         }
+        if let Some(back) = self.step_back {
+            // Not earlier than where the step started (variable frame rate, or the gap guessed short): go further back.
+            if frame.pts + Duration::from_millis(1) > back.from {
+                if let Some(next) = back.retry(self.start_or_zero()) {
+                    self.step_back = Some(next);
+                    self.seek_exact(next.target(self.start_or_zero()));
+                    return Ok(None);
+                }
+                self.step_back_result = Some(StepBack::AtStart);
+            } else {
+                self.step_back_result = Some(StepBack::Moved);
+            }
+            self.step_back = None;
+        }
+        if let Some(last) = self.last_pts
+            && let Some(gap) = frame.pts.checked_sub(last)
+            && (Duration::from_millis(1)..=Duration::from_secs(1)).contains(&gap)
+        {
+            self.frame_gap = Some(gap);
+        }
+        self.last_pts = Some(frame.pts);
         self.shown = Some(frame.pts);
         if self.stepping.is_some() {
             self.pause();
@@ -825,6 +858,7 @@ impl Player {
     /// Plays (or asks to, while still opening). From the end, starts again from the beginning.
     pub fn play(&mut self) {
         self.end_step();
+        self.step_back = None;
         if !self.core.is_initialized() {
             self.pending_play = true;
             return;
@@ -861,6 +895,12 @@ impl Player {
 
     /// Seeks to `position` (to the nearest frame lumina lands on), keeping play/pause as it was.
     pub fn seek(&mut self, position: Duration) {
+        self.step_back = None;
+        self.seek_exact(position);
+    }
+
+    /// An exact seek, without cancelling a step back (its own retries go through here).
+    fn seek_exact(&mut self, position: Duration) {
         if !self.core.is_initialized() {
             self.pending_seek = Some(position);
             return;
@@ -879,6 +919,7 @@ impl Player {
     /// Seeks to the keyframe at or before `position` and shows it: fast, for scrubbing (the seek bar dragged), not
     /// exact. [`Player::seek`] on release goes to the exact place.
     pub fn seek_keyframe(&mut self, position: Duration) {
+        self.step_back = None;
         if !self.core.is_initialized() {
             self.pending_seek = Some(position);
             return;
@@ -1036,8 +1077,8 @@ impl Player {
     }
 
     /// Shows the next frame and stays paused (VLC's Next Frame): plays, muted, until the decoder hands out the
-    /// next frame. Seeking can't do it: lumina lands a seek within half a second, not on a frame. Returns `false`,
-    /// doing nothing, while opening or at the end.
+    /// next frame (cheaper than an exact seek, which decodes from the keyframe before). Returns `false`, doing
+    /// nothing, while opening or at the end.
     pub fn step_frame(&mut self) -> bool {
         if !self.core.is_initialized() || self.ended {
             return false;
@@ -1047,6 +1088,54 @@ impl Player {
         self.core.set_muted(true);
         self.stepping = Some(muted);
         true
+    }
+
+    /// Shows the frame before the one on screen and stays paused (VLC 4's Previous Frame): an exact seek to one and
+    /// a half frames back, so the first frame at or after it is the previous one; if what arrives isn't earlier
+    /// (variable frame rate), it goes further back, at most [`STEP_BACK_RETRIES`] times. No frame history is kept:
+    /// each step decodes from the keyframe before it. [`Player::take_step_back_result`] says how it ended.
+    pub fn step_back(&mut self) -> StepBack {
+        let Some(now) = self.shown.filter(|_| self.core.is_initialized()) else {
+            return StepBack::Unavailable;
+        };
+        let first = self.start_or_zero();
+        // The first frame, or so close to it that no earlier frame can exist.
+        if now <= first + Duration::from_millis(1) {
+            return StepBack::AtStart;
+        }
+        self.pause();
+        let back = StepBackTry {
+            from: now,
+            back: self.first_step_back(),
+            tries: 0,
+        };
+        self.step_back = Some(back);
+        self.step_back_result = None;
+        self.seek_exact(back.target(first));
+        StepBack::Moved
+    }
+
+    /// How the last step back ended (once: reading it clears it); `None` while one is under way or none was asked.
+    pub fn take_step_back_result(&mut self) -> Option<StepBack> {
+        self.step_back_result.take()
+    }
+
+    /// How far back the first try goes. A frame length measured while playing is reliable: one and a half of it
+    /// lands on the frame before. Without one (just after a seek) the container's frame rate can be an average (a
+    /// variable frame rate), and a step that long could skip frames unseen, so start at three quarters of it (or of
+    /// 1/30 s, VLC's default, `input.c:2068-2071`): landing on the same frame again only costs a retry, twice as far.
+    fn first_step_back(&self) -> Duration {
+        let back = self.frame_gap.map_or_else(
+            || {
+                let frame = self
+                    .frame_rate()
+                    .and_then(|fps| Duration::try_from_secs_f64(1.0 / f64::from(fps)).ok())
+                    .unwrap_or(Duration::from_micros(33_333));
+                frame * 3 / 4
+            },
+            |gap| gap * 3 / 2,
+        );
+        back.clamp(Duration::from_millis(1), Duration::from_secs(1))
     }
 
     /// The source's audio tracks.
@@ -1505,6 +1594,45 @@ fn lasted(on: bool, since: &Cell<Option<Instant>>, now: Instant) -> bool {
     let start = since.get().unwrap_or(now);
     since.set(Some(start));
     now.saturating_duration_since(start) >= STALL
+}
+
+/// How many times a step back goes further back (twice as far each time) when what arrives isn't earlier than where
+/// it started: from three quarters of a 30 fps frame, six doublings reach 1.6 s.
+pub const STEP_BACK_RETRIES: u8 = 6;
+
+/// What [`Player::step_back`] did, or how it ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepBack {
+    /// A seek to the previous frame is under way (the frame arrives through `poll`), or it arrived.
+    Moved,
+    /// This is the first frame: nothing earlier to show.
+    AtStart,
+    /// Nothing to step back from (opening, or no frame shown yet).
+    Unavailable,
+}
+
+/// One step back under way: where it started, how far back the first try went, the retries so far.
+#[derive(Debug, Clone, Copy)]
+struct StepBackTry {
+    from: Duration,
+    back: Duration,
+    tries: u8,
+}
+
+impl StepBackTry {
+    /// `back` before `from`, doubled per retry: an exact seek shows the first frame at or after it.
+    fn target(self, first: Duration) -> Duration {
+        let back = self.back.saturating_mul(1 << self.tries);
+        self.from.saturating_sub(back).max(first)
+    }
+
+    /// The next try, if any left and there's earlier room to go.
+    fn retry(self, first: Duration) -> Option<Self> {
+        (self.tries < STEP_BACK_RETRIES && self.target(first) > first).then_some(Self {
+            tries: self.tries + 1,
+            ..self
+        })
+    }
 }
 
 #[cfg(test)]
