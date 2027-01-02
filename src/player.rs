@@ -35,7 +35,10 @@ pub use lumina_video_core::media_info::Variant;
 
 use crate::convert::{Colour, ConvertError, VideoFrame};
 use crate::record::{RecordError, Recorder};
-use crate::subtitles::{SubtitleError, SubtitleImage, SubtitleStyle, SubtitleTrack, Subtitles};
+use crate::subtitles::{
+    SecondaryPlace, SubtitleError, SubtitleImage, SubtitleImages, SubtitleStyle, SubtitleTrack,
+    Subtitles,
+};
 
 /// Lowest and highest playback speed lumina accepts.
 pub const SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.25..=4.0;
@@ -204,6 +207,8 @@ pub struct Player {
     stepping: Option<bool>,
     // How much later (positive) or earlier subtitles show than their times, in milliseconds.
     subtitle_delay: i64,
+    // The secondary subtitle track's own delay, the same way.
+    secondary_subtitle_delay: i64,
     ended: bool,
     // Our presentation clock for sources without sound (when, at which pts and at which speed it started), and a
     // frame lumina handed out before it was due on it. Restarted by play, pause, seek and speed changes.
@@ -555,6 +560,7 @@ impl Player {
             shown: None,
             stepping: None,
             subtitle_delay: 0,
+            secondary_subtitle_delay: 0,
             ended: false,
             clock: None,
             has_sound: None,
@@ -1208,7 +1214,7 @@ impl Player {
     }
 
     /// Shows subtitle track `id`, or none (mpv's `sid`, `no` for off). Opening first starts a thread that reads
-    /// the track from the current position.
+    /// the track from the current position. The secondary's own track moves here (the secondary turns off).
     ///
     /// # Errors
     /// [`PlayerError::Subtitle`] if there's no such track or its reader can't start.
@@ -1242,11 +1248,21 @@ impl Player {
     /// shown at on screen, so text is sharp); `None` when nothing shows. Call on every repaint, after
     /// [`Player::poll`]; an unchanged subtitle comes back with the same pixels.
     pub fn subtitle(&mut self, display: (u32, u32)) -> Option<SubtitleImage> {
+        self.subtitles(display).primary
+    }
+
+    /// Both subtitle tracks' images showing now, drawn for a video area of `display` pixels: the primary as
+    /// [`Player::subtitle`] gives it, and the secondary's (each at its own delay), its text placed as
+    /// [`Player::set_secondary_subtitle_place`] says. Call on every repaint, after [`Player::poll`]; unchanged
+    /// images come back with the same pixels.
+    pub fn subtitles(&mut self, display: (u32, u32)) -> SubtitleImages {
         if display.0 == 0 || display.1 == 0 {
-            return None;
+            return SubtitleImages::default();
         }
         let video = self.dimensions().unwrap_or(display);
-        let at = shifted(self.position(), self.subtitle_delay);
+        let position = self.position();
+        let at = shifted(position, self.subtitle_delay);
+        let secondary_at = shifted(position, self.secondary_subtitle_delay);
         // Closed captions show up in the video once playing; lumina lists them.
         if self.subtitles.look_for_captions()
             && let Some(track) = self
@@ -1260,7 +1276,62 @@ impl Player {
         }
         let core = &self.core;
         self.subtitles
-            .image(at, display, video, |p| core.embedded_subtitle_at(p))
+            .images(at, secondary_at, display, video, |p| {
+                core.embedded_subtitle_at(p)
+            })
+    }
+
+    /// The secondary subtitle track shown with the primary (VLC's secondary subtitles), by [`SubtitleTrack::id`];
+    /// `None` when off.
+    #[must_use]
+    pub fn selected_secondary_subtitle_track(&self) -> Option<u32> {
+        self.subtitles.secondary()
+    }
+
+    /// Shows subtitle track `id` as a second track at the same time as the primary, or none. It has its own reader
+    /// thread (reading a network source once more) and its own delay. Choosing the secondary's track as the primary
+    /// later turns the secondary off.
+    ///
+    /// # Errors
+    /// [`PlayerError::Subtitle`]: [`SubtitleError::SameTrack`] for the primary's own track, else as
+    /// [`Player::select_subtitle_track`].
+    pub fn select_secondary_subtitle_track(&mut self, id: Option<u32>) -> Result<(), PlayerError> {
+        self.subtitles
+            .select_secondary(id, &self.url, self.position())?;
+        self.core
+            .select_subtitle_track(self.subtitles.lumina_track());
+        Ok(())
+    }
+
+    /// Why the secondary subtitle track couldn't be read, if it couldn't.
+    #[must_use]
+    pub fn secondary_subtitle_error(&self) -> Option<SubtitleError> {
+        self.subtitles.secondary_error()
+    }
+
+    /// Shows the secondary subtitles `delay_ms` later than their times (earlier when negative), on their own,
+    /// within ±[`MAX_SUBTITLE_DELAY_MS`].
+    pub fn set_secondary_subtitle_delay(&mut self, delay_ms: i64) {
+        self.secondary_subtitle_delay =
+            delay_ms.clamp(-MAX_SUBTITLE_DELAY_MS, MAX_SUBTITLE_DELAY_MS);
+    }
+
+    /// The secondary subtitle delay, in milliseconds.
+    #[must_use]
+    pub fn secondary_subtitle_delay(&self) -> i64 {
+        self.secondary_subtitle_delay
+    }
+
+    /// Where secondary text subtitles show: just above the primary (the default) or at the top. Bitmap tracks keep
+    /// their own place.
+    pub fn set_secondary_subtitle_place(&mut self, place: SecondaryPlace) {
+        self.subtitles.secondary_place = place;
+    }
+
+    /// Where secondary text subtitles show.
+    #[must_use]
+    pub fn secondary_subtitle_place(&self) -> SecondaryPlace {
+        self.subtitles.secondary_place
     }
 
     /// Shows subtitles `delay_ms` later than their times (earlier when negative; VLC's subtitle delay), within

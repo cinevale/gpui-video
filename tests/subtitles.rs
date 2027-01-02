@@ -655,6 +655,64 @@ fn closed_captions_in_the_video_are_listed_and_shown() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// Closed captions as the secondary track under a text primary: lumina decodes them for the secondary, both show;
+/// the captions can't be both tracks.
+#[test]
+fn closed_captions_show_as_the_secondary_under_a_text_primary() {
+    let dir = scratch("captions-secondary");
+    let Some(ts) = captioned(&dir) else { return };
+    let srt = dir.join("primary.srt");
+    std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:04,000\nThe primary\n\n").expect("write");
+    let mut player = open(&ts);
+    player.play();
+    let deadline = std::time::Instant::now() + OPEN;
+    let captions = loop {
+        player.poll().expect("frames convert");
+        let _ = player.subtitles(DISPLAY);
+        if let Some(t) = player
+            .subtitle_tracks()
+            .into_iter()
+            .find(|t| t.codec.as_deref() == Some("eia_608"))
+        {
+            break t.id;
+        }
+        assert!(std::time::Instant::now() < deadline, "no captions track");
+        std::thread::sleep(Duration::from_millis(4));
+    };
+    player
+        .select_subtitle_track(Some(captions))
+        .expect("chosen");
+    assert_eq!(
+        player.select_secondary_subtitle_track(Some(captions)),
+        Err(PlayerError::Subtitle(SubtitleError::SameTrack(captions))),
+        "one track can't be both"
+    );
+    let primary = player.add_subtitle(&srt).expect("a subtitle file");
+    player
+        .select_secondary_subtitle_track(Some(captions))
+        .expect("captions as the secondary");
+    assert_eq!(player.selected_subtitle_track(), Some(primary));
+    player.seek(Duration::ZERO);
+    let deadline = std::time::Instant::now() + OPEN;
+    loop {
+        player.poll().expect("frames convert");
+        let shown = player.subtitles(DISPLAY);
+        if let (Some(_), Some(caption)) = (&shown.primary, &shown.secondary) {
+            let (white, _) = colour_and_height(caption, [255, 255, 255]);
+            assert!(white > 100, "the caption's text: {white} px");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "both didn't show: {:?}",
+            (shown.primary.is_some(), shown.secondary.is_some())
+        );
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    drop(player);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// A subtitle style (VLC's font, colour, background and position) draws plain text tracks its way, at once; an ASS
 /// track keeps its own styling, as mpv leaves it.
 #[test]

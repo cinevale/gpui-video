@@ -179,14 +179,14 @@ impl Ass {
     }
 
     /// Draws what shows at `now_ms` for a picture shown at `frame` pixels from a video stored at `storage`
-    /// pixels: a `frame`-sized straight-alpha BGRA image, `None` if nothing shows, and whether it changed since the
-    /// last call.
+    /// pixels: a `frame`-sized straight-alpha BGRA image and the box its text covers in it (`x, y, width,
+    /// height`), `None` if nothing shows, and whether it changed since the last call.
     pub fn render(
         &mut self,
         now_ms: i64,
         frame: (u32, u32),
         storage: (u32, u32),
-    ) -> (Option<Vec<u8>>, bool) {
+    ) -> (Option<(Vec<u8>, TextBox)>, bool) {
         let side = |v: u32| c_int::try_from(v.clamp(1, MAX_SIDE)).unwrap_or(1);
         let (w, h) = (side(frame.0), side(frame.1));
         let mut changed: c_int = 0;
@@ -211,6 +211,7 @@ impl Ass {
         }
         let (w, h) = (w.unsigned_abs() as usize, h.unsigned_abs() as usize);
         let mut bgra = vec![0u8; w * h * 4];
+        let mut covered: Option<(usize, usize, usize, usize)> = None;
         let mut image = images;
         while !image.is_null() {
             // SAFETY: a non-null pointer from the list libass just returned (see above).
@@ -219,10 +220,46 @@ impl Ass {
             // than `w`), so this length stays inside it.
             let bitmap = unsafe { image_bytes(current) };
             blend(&mut bgra, w, h, current, bitmap);
+            if let Some((x0, y0, x1, y1)) = clipped(current, w, h) {
+                covered = Some(covered.map_or((x0, y0, x1, y1), |(a, b, c, d)| {
+                    (a.min(x0), b.min(y0), c.max(x1), d.max(y1))
+                }));
+            }
             image = current.next;
         }
-        (Some(bgra), changed != 0)
+        let Some((x0, y0, x1, y1)) = covered else {
+            // Only empty pieces: nothing to show.
+            return (None, changed != 0);
+        };
+        // Inside the frame, which is at most MAX_SIDE a side.
+        let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+        let text_box = TextBox {
+            x: n(x0),
+            y: n(y0),
+            width: n(x1 - x0),
+            height: n(y1 - y0),
+        };
+        (Some((bgra, text_box)), changed != 0)
     }
+}
+
+/// Where drawn text sits in its frame, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextBox {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// One libass piece's rectangle inside a `w` x `h` frame (`x0, y0, x1, y1`, ends excluded); `None` if it's empty
+/// there.
+fn clipped(image: &AssImage, w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+    let x0 = usize::try_from(image.dst_x).ok()?;
+    let y0 = usize::try_from(image.dst_y).ok()?;
+    let x1 = x0.saturating_add(usize::try_from(image.w).ok()?).min(w);
+    let y1 = y0.saturating_add(usize::try_from(image.h).ok()?).min(h);
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
 }
 
 /// The alpha bytes of one libass image: `stride * (h - 1) + w`.
@@ -317,9 +354,27 @@ MarginV, Encoding\nStyle: Default,DejaVu Sans,40,&H000000FF,&H000000FF,&H0000000
         let size = (640, 360);
         assert_eq!(ass.render(500, size, size).0, None, "before the event");
         let (shown, changed) = ass.render(1500, size, size);
-        let shown = shown.expect("the event shows");
+        let (shown, text_box) = shown.expect("the event shows");
         assert!(changed);
         assert_eq!(shown.len(), 640 * 360 * 4);
+        // The box covers every drawn pixel, and the text sits at the bottom.
+        for (i, p) in shown.chunks(4).enumerate() {
+            let (x, y) = (
+                u32::try_from(i % 640).unwrap(),
+                u32::try_from(i / 640).unwrap(),
+            );
+            if p[3] > 0 {
+                assert!(
+                    (text_box.x..text_box.x + text_box.width).contains(&x)
+                        && (text_box.y..text_box.y + text_box.height).contains(&y),
+                    "({x}, {y}) outside {text_box:?}"
+                );
+            }
+        }
+        assert!(
+            text_box.y > 180 && text_box.y + text_box.height <= 360,
+            "{text_box:?}"
+        );
         let opaque: Vec<&[u8]> = shown.chunks(4).filter(|p| p[3] == 255).collect();
         assert!(opaque.len() > 100, "text drawn");
         // The style's primary colour is &H000000FF (ASS is BGR): red, so BGRA 0, 0, 255.
@@ -329,7 +384,7 @@ MarginV, Encoding\nStyle: Default,DejaVu Sans,40,&H000000FF,&H000000FF,&H0000000
         // The same event again (same ReadOrder) doesn't draw twice.
         ass.add_event(b"0,0,Default,,0,0,0,,Red text", 1000, 2000);
         let again = ass.render(1500, size, size).0.expect("still shows");
-        assert_eq!(again, shown);
+        assert_eq!(again.0, shown);
     }
 
     /// Columns between the first and last drawn pixel.
@@ -347,9 +402,9 @@ MarginV, Encoding\nStyle: Default,DejaVu Sans,40,&H000000FF,&H000000FF,&H0000000
     fn text_keeps_its_shape_when_the_picture_is_cropped() {
         let mut ass = Ass::new(HEADER).expect("libass starts");
         ass.add_event(b"0,0,Default,,0,0,0,,Wide text", 0, 2000);
-        let whole = ass.render(100, (640, 360), (640, 360)).0.expect("shows");
+        let whole = ass.render(100, (640, 360), (640, 360)).0.expect("shows").0;
         // A 4:3 crop of the 16:9 video: shown 480x360, the video still stored at 640x360.
-        let cropped = ass.render(100, (480, 360), (640, 360)).0.expect("shows");
+        let cropped = ass.render(100, (480, 360), (640, 360)).0.expect("shows").0;
         let (a, b) = (text_width(&whole, 640), text_width(&cropped, 480));
         assert!(a > 100 && a.abs_diff(b) <= 2, "{a} vs {b} columns");
     }

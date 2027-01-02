@@ -68,8 +68,9 @@ pub struct VideoView {
     crop: Option<f32>,
     aspect: Option<f32>,
     adjust: gpui::PictureAdjust,
-    // The subtitle shown, and the GPUI image made of it.
+    // The subtitles shown (the primary's, the secondary's), and the GPUI images made of them.
     subtitle: Option<(SubtitleImage, Arc<RenderImage>)>,
+    subtitle_secondary: Option<(SubtitleImage, Arc<RenderImage>)>,
     // The size the picture was last painted at, in device pixels: what subtitles are rendered for. Written by the
     // paint closure, read by the next render (one repaint late after a resize).
     display: Rc<Cell<(u32, u32)>>,
@@ -89,6 +90,7 @@ impl VideoView {
             aspect: None,
             adjust: gpui::PictureAdjust::NONE,
             subtitle: None,
+            subtitle_secondary: None,
             display: Rc::default(),
         }
     }
@@ -174,27 +176,38 @@ impl VideoView {
         Ok(())
     }
 
-    /// Takes the subtitle showing now from the player, as a GPUI image (made again only when it changed; the one
-    /// it replaces is freed from GPUI's atlas).
+    /// Takes the subtitles showing now from the player, as GPUI images (each made again only when it changed; the
+    /// one it replaces is freed from GPUI's atlas).
     fn update_subtitle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let wanted = self.player.subtitle(self.display.get());
-        let same = match (&wanted, &self.subtitle) {
-            (Some(new), Some((old, _))) => Arc::ptr_eq(&new.bgra, &old.bgra) && new == old,
-            (None, None) => true,
-            _ => false,
-        };
-        if same {
-            return;
-        }
-        let image = wanted.and_then(|sub| {
-            let frame =
-                ImageFrame::from_bgra(sub.width, sub.height, sub.bgra.to_vec(), Duration::ZERO)
-                    .ok()?;
-            Some((sub, Arc::new(RenderImage::from_frames([frame]))))
-        });
-        if let Some((_, old)) = std::mem::replace(&mut self.subtitle, image) {
-            cx.drop_image(old, Some(window));
-        }
+        let wanted = self.player.subtitles(self.display.get());
+        update_image(&mut self.subtitle, wanted.primary, window, cx);
+        update_image(&mut self.subtitle_secondary, wanted.secondary, window, cx);
+    }
+}
+
+/// `shown` becomes `wanted`, its GPUI image made again only when the pixels changed; the one it replaces is freed
+/// from GPUI's atlas.
+fn update_image(
+    shown: &mut Option<(SubtitleImage, Arc<RenderImage>)>,
+    wanted: Option<SubtitleImage>,
+    window: &mut Window,
+    cx: &mut Context<VideoView>,
+) {
+    let same = match (&wanted, &*shown) {
+        (Some(new), Some((old, _))) => Arc::ptr_eq(&new.bgra, &old.bgra) && new == old,
+        (None, None) => true,
+        _ => false,
+    };
+    if same {
+        return;
+    }
+    let image = wanted.and_then(|sub| {
+        let frame =
+            ImageFrame::from_bgra(sub.width, sub.height, sub.bgra.to_vec(), Duration::ZERO).ok()?;
+        Some((sub, Arc::new(RenderImage::from_frames([frame]))))
+    });
+    if let Some((_, old)) = std::mem::replace(shown, image) {
+        cx.drop_image(old, Some(window));
     }
 }
 
@@ -240,6 +253,7 @@ impl Render for VideoView {
         // bounds the picture was painted at.
         let frame = self.frame.clone();
         let subtitle = self.subtitle.clone();
+        let subtitle_secondary = self.subtitle_secondary.clone();
         let display = Rc::clone(&self.display);
         let (crop, aspect, adjust) = (self.crop, self.aspect, self.adjust);
         div().size_full().bg(gpui::black()).child(
@@ -281,7 +295,8 @@ impl Render for VideoView {
                     )]
                     let device = |p: Pixels| (f32::from(p) * scale).round().max(0.0) as u32;
                     display.set((device(shown.size.width), device(shown.size.height)));
-                    if let Some((placed, image)) = subtitle {
+                    // The secondary after the primary, over it where they'd meet.
+                    for (placed, image) in subtitle.into_iter().chain(subtitle_secondary) {
                         let bounds = place(shown, &placed);
                         // As for frames: skipped if the atlas can't take it.
                         let _ =

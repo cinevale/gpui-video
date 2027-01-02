@@ -21,7 +21,7 @@ use std::time::Duration;
 use ffmpeg_next as ffmpeg;
 use lumina_video_core::media_backend::{ContainerInfo, StreamKind};
 
-use crate::ass::Ass;
+use crate::ass::{Ass, TextBox};
 use crate::ff;
 
 /// A subtitle track the player can show.
@@ -61,6 +61,25 @@ pub struct SubtitleImage {
     pub canvas: (u32, u32),
     /// The pixels.
     pub bgra: Arc<[u8]>,
+}
+
+/// The subtitles showing at one moment: the primary track's, and the secondary track's placed beside it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubtitleImages {
+    /// The primary track's, as [`Player::subtitle`](crate::Player::subtitle) gives it.
+    pub primary: Option<SubtitleImage>,
+    /// The secondary track's: text moved where [`SecondaryPlace`] says; a bitmap where its stream puts it.
+    pub secondary: Option<SubtitleImage>,
+}
+
+/// Where a secondary text track shows (VLC's secondary subtitle placement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SecondaryPlace {
+    /// Stacked just above the primary's text, or where the primary would be when none shows.
+    #[default]
+    AbovePrimary,
+    /// At the top of the picture, as far from the top as it would sit from the bottom.
+    Top,
 }
 
 /// How far ahead of the position the reader decodes: what a slow read can absorb before a cue shows late.
@@ -270,6 +289,9 @@ pub enum SubtitleError {
     /// The track couldn't be read or decoded; the message says why.
     #[error("the subtitles couldn't be read: {0}")]
     Read(String),
+    /// The track is already shown as the other one (primary or secondary): one track can't be both.
+    #[error("subtitle track {0} is already shown")]
+    SameTrack(u32),
 }
 
 /// The player's subtitle tracks and the one being shown.
@@ -278,6 +300,14 @@ pub(crate) struct Subtitles {
     selected: Option<u32>,
     active: Option<Active>,
     error: Option<SubtitleError>,
+    /// A second track shown at the same time (never the same as `selected`), with its own reader.
+    secondary: Option<u32>,
+    secondary_active: Option<Active>,
+    secondary_error: Option<SubtitleError>,
+    pub(crate) secondary_place: SecondaryPlace,
+    /// The secondary's last placed image and what it was made from (its drawn pixels, its top), so an unchanged one
+    /// is handed out again with the same pixels.
+    secondary_placed: Option<(Arc<[u8]>, u32, SubtitleImage)>,
     /// How the source is opened again for an embedded track (its headers, checked TLS).
     pub(crate) network: crate::network::NetworkOptions,
     /// Text subtitles' size, times their styled size.
@@ -295,6 +325,11 @@ impl Subtitles {
             selected: None,
             active: None,
             error: None,
+            secondary: None,
+            secondary_active: None,
+            secondary_error: None,
+            secondary_place: SecondaryPlace::default(),
+            secondary_placed: None,
             network: crate::network::NetworkOptions::default(),
             text_scale: 1.0,
             style: SubtitleStyle::default(),
@@ -358,11 +393,13 @@ impl Subtitles {
             .any(|(_, o)| matches!(o, Origin::Captions(_)))
     }
 
-    /// lumina's subtitle track to decode: the captions while they're shown.
+    /// lumina's subtitle track to decode: the captions while they're shown, as the primary or the secondary (there's
+    /// one captions track, and a track is never both).
     pub(crate) fn lumina_track(&self) -> Option<u32> {
-        let id = self.selected?;
         self.tracks.iter().find_map(|(t, o)| match o {
-            Origin::Captions(lumina) if t.id == id => Some(*lumina),
+            Origin::Captions(lumina) if [self.selected, self.secondary].contains(&Some(t.id)) => {
+                Some(*lumina)
+            }
             _ => None,
         })
     }
@@ -385,6 +422,25 @@ impl Subtitles {
 
     pub(crate) fn error(&self) -> Option<SubtitleError> {
         self.error.clone()
+    }
+
+    pub(crate) fn secondary(&self) -> Option<u32> {
+        self.secondary
+    }
+
+    pub(crate) fn secondary_error(&self) -> Option<SubtitleError> {
+        self.secondary_error.clone()
+    }
+
+    fn origin(&self, id: Option<u32>) -> Result<Option<Origin>, SubtitleError> {
+        id.map(|id| {
+            self.tracks
+                .iter()
+                .find(|(t, _)| t.id == id)
+                .map(|(_, o)| o.clone())
+                .ok_or(SubtitleError::NoSuchTrack(id))
+        })
+        .transpose()
     }
 
     /// Adds a subtitle file as a track (mpv's `sub-add`), returning its id.
@@ -412,22 +468,47 @@ impl Subtitles {
         source: &str,
         position: Duration,
     ) -> Result<(), SubtitleError> {
-        let origin = match id {
-            Some(id) => Some(
-                self.tracks
-                    .iter()
-                    .find(|(t, _)| t.id == id)
-                    .map(|(_, o)| o.clone())
-                    .ok_or(SubtitleError::NoSuchTrack(id))?,
-            ),
-            None => None,
-        };
+        let origin = self.origin(id)?;
         // Dropping the old reader stops and joins its thread.
         self.active = None;
         self.error = None;
         self.selected = id;
+        if id.is_some() && id == self.secondary {
+            // The newest choice wins: the track moves from secondary to primary.
+            self.secondary = None;
+            self.secondary_active = None;
+            self.secondary_error = None;
+        }
         if let Some(origin) = origin {
             self.active = Some(Active::start(
+                origin,
+                source,
+                position,
+                &self.network,
+                &self.style,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Shows track `id` as the secondary from `position` (`None` turns it off); never the primary's track.
+    pub(crate) fn select_secondary(
+        &mut self,
+        id: Option<u32>,
+        source: &str,
+        position: Duration,
+    ) -> Result<(), SubtitleError> {
+        if let Some(id) = id.filter(|id| Some(*id) == self.selected) {
+            return Err(SubtitleError::SameTrack(id));
+        }
+        let origin = self.origin(id)?;
+        // Dropping the old reader stops and joins its thread.
+        self.secondary_active = None;
+        self.secondary_error = None;
+        self.secondary_placed = None;
+        self.secondary = id;
+        if let Some(origin) = origin {
+            self.secondary_active = Some(Active::start(
                 origin,
                 source,
                 position,
@@ -450,44 +531,170 @@ impl Subtitles {
             return Ok(());
         }
         self.style = style;
+        let secondary = self.secondary_active.is_some().then_some(self.secondary);
         if self.active.is_some() {
             self.select(self.selected, source, position)?;
+        }
+        if let Some(secondary) = secondary {
+            self.select_secondary(secondary, source, position)?;
         }
         Ok(())
     }
 
     /// The position jumped: the reader starts again from there.
     pub(crate) fn seek(&mut self, position: Duration) {
-        if let Some(active) = &mut self.active {
+        for active in [&mut self.active, &mut self.secondary_active]
+            .into_iter()
+            .flatten()
+        {
             active.seek(position);
         }
     }
 
-    /// The subtitle showing at `position`, for a video shown at `display` pixels and stored at `video` pixels;
-    /// `caption` gives the closed caption showing at a position, for the captions track.
-    pub(crate) fn image(
+    /// The subtitles showing: the primary's at `position`, the secondary's at `secondary_at` (its own delay), for
+    /// a video shown at `display` pixels and stored at `video` pixels; `caption` gives the closed caption showing
+    /// at a position, for the captions track.
+    pub(crate) fn images(
         &mut self,
         position: Duration,
+        secondary_at: Duration,
         display: (u32, u32),
         video: (u32, u32),
-        caption: impl FnOnce(Duration) -> Option<String>,
-    ) -> Option<SubtitleImage> {
-        let active = self.active.as_mut()?;
-        if active.reader.is_none() {
-            active.show_caption(caption(position), position);
-        }
-        if let Err(e) = active.take_cues(position) {
-            self.error = Some(e);
-        }
-        // A text track's renderer (new, or the size changed) draws at the size asked for; what it drew before is
-        // stale.
-        if let Some(ass) = active.ass.as_mut()
-            && (ass.font_scale() - self.text_scale).abs() > f64::EPSILON
+        caption: impl Fn(Duration) -> Option<String>,
+    ) -> SubtitleImages {
+        let scale = self.text_scale;
+        let primary = draw(
+            self.active.as_mut(),
+            &mut self.error,
+            position,
+            (display, video),
+            scale,
+            &caption,
+        );
+        let Some(secondary) = draw(
+            self.secondary_active.as_mut(),
+            &mut self.secondary_error,
+            secondary_at,
+            (display, video),
+            scale,
+            &caption,
+        ) else {
+            return SubtitleImages {
+                primary,
+                secondary: None,
+            };
+        };
+        let text_box = self.secondary_active.as_ref().and_then(Active::text_box);
+        let Some(text_box) = text_box else {
+            // A bitmap keeps the place its stream gives it.
+            return SubtitleImages {
+                primary,
+                secondary: Some(secondary),
+            };
+        };
+        // The primary's top edge in display pixels: its text, or its picture scaled as it's shown.
+        let primary_top = primary.as_ref().and_then(|image| {
+            match self.active.as_ref().and_then(Active::text_box) {
+                Some(b) => Some(b.y),
+                None => u32::try_from(
+                    u64::from(image.y) * u64::from(display.1) / u64::from(image.canvas.1.max(1)),
+                )
+                .ok(),
+            }
+        });
+        let top = secondary_top(text_box, primary_top, self.secondary_place, display.1);
+        if let Some((from, at, placed)) = &self.secondary_placed
+            && Arc::ptr_eq(from, &secondary.bgra)
+            && *at == top
         {
-            ass.set_font_scale(self.text_scale);
-            active.drawn = None;
+            return SubtitleImages {
+                primary,
+                secondary: Some(placed.clone()),
+            };
         }
-        active.image(position, display, video)
+        let placed = crop(&secondary, text_box, top);
+        self.secondary_placed = Some((Arc::clone(&secondary.bgra), top, placed.clone()));
+        SubtitleImages {
+            primary,
+            secondary: Some(placed),
+        }
+    }
+}
+
+/// One track's image at `position` (`sizes`: the display's and the video's), with its reader's failure kept in
+/// `error`.
+fn draw(
+    active: Option<&mut Active>,
+    error: &mut Option<SubtitleError>,
+    position: Duration,
+    (display, video): ((u32, u32), (u32, u32)),
+    text_scale: f64,
+    caption: &impl Fn(Duration) -> Option<String>,
+) -> Option<SubtitleImage> {
+    let active = active?;
+    if active.reader.is_none() {
+        active.show_caption(caption(position), position);
+    }
+    if let Err(e) = active.take_cues(position) {
+        *error = Some(e);
+    }
+    // A text track's renderer (new, or the size changed) draws at the size asked for; what it drew before is
+    // stale.
+    if let Some(ass) = active.ass.as_mut()
+        && (ass.font_scale() - text_scale).abs() > f64::EPSILON
+    {
+        ass.set_font_scale(text_scale);
+        active.drawn = None;
+    }
+    active.image(position, display, video)
+}
+
+/// The space between a secondary text and the primary's, for a display `height` pixels high: 8 at 720.
+fn gap(height: u32) -> u32 {
+    height / 90
+}
+
+/// Where a secondary text drawn in `text_box` goes, as its top edge in a display `height` high: moved up just above
+/// the primary (whose top is `primary_top`) when they'd overlap, as VLC pushes a secondary away, or mirrored to the
+/// top.
+fn secondary_top(
+    text_box: TextBox,
+    primary_top: Option<u32>,
+    place: SecondaryPlace,
+    height: u32,
+) -> u32 {
+    let bottom = text_box.y.saturating_add(text_box.height);
+    match place {
+        SecondaryPlace::Top => height.saturating_sub(bottom),
+        SecondaryPlace::AbovePrimary => match primary_top {
+            Some(top) if bottom.saturating_add(gap(height)) > top => top
+                .saturating_sub(gap(height))
+                .saturating_sub(text_box.height),
+            _ => text_box.y,
+        },
+    }
+}
+
+/// `image` (a whole-display text picture) cut to `text_box` and placed with its top at `top`.
+fn crop(image: &SubtitleImage, text_box: TextBox, top: u32) -> SubtitleImage {
+    let stride = image.width as usize * 4;
+    let (x, w) = (text_box.x as usize * 4, text_box.width as usize * 4);
+    let mut bgra = Vec::with_capacity(w * text_box.height as usize);
+    for row in text_box.y..text_box.y.saturating_add(text_box.height) {
+        let at = row as usize * stride + x;
+        // The box lies inside the picture libass drew (`Ass::render`); a short row would only mean a smaller picture.
+        if let Some(line) = image.bgra.get(at..at + w) {
+            bgra.extend_from_slice(line);
+        }
+    }
+    let height = u32::try_from(bgra.len() / w.max(1)).unwrap_or(0);
+    SubtitleImage {
+        width: text_box.width,
+        height,
+        x: text_box.x,
+        y: top,
+        canvas: image.canvas,
+        bgra: bgra.into(),
     }
 }
 
@@ -528,9 +735,13 @@ struct Active {
     seen: HashSet<(i64, String)>,
     // Bitmap cues by start time.
     pictures: Vec<Picture>,
-    // The last image libass drew and what for (time, size), so an unchanged one is handed out again.
-    drawn: Option<(i64, (u32, u32), Option<SubtitleImage>)>,
+    // The last image libass drew and what for (time, size), and the box its text covers, so an unchanged one is
+    // handed out again.
+    drawn: Option<(i64, (u32, u32), Option<Drawn>)>,
 }
+
+/// A text track's picture and the box its text covers in it.
+type Drawn = (SubtitleImage, TextBox);
 
 impl Active {
     fn start(
@@ -569,6 +780,13 @@ impl Active {
             pictures: Vec::new(),
             drawn: None,
         })
+    }
+
+    /// The box the text drawn last covers, for a text track showing something.
+    fn text_box(&self) -> Option<TextBox> {
+        self.drawn
+            .as_ref()
+            .and_then(|(_, _, image)| image.as_ref().map(|(_, b)| *b))
     }
 
     fn seek(&mut self, position: Duration) {
@@ -687,9 +905,9 @@ impl Active {
                 && *at == now
                 && *size == display
             {
-                return image.clone();
+                return image.as_ref().map(|(image, _)| image.clone());
             }
-            let (bgra, changed) = ass.render(now, display, video);
+            let (rendered, changed) = ass.render(now, display, video);
             let keep = !changed
                 && self
                     .drawn
@@ -698,17 +916,21 @@ impl Active {
             let image = if keep {
                 self.drawn.as_ref().and_then(|(_, _, image)| image.clone())
             } else {
-                bgra.map(|bgra| SubtitleImage {
-                    width: display.0,
-                    height: display.1,
-                    x: 0,
-                    y: 0,
-                    canvas: display,
-                    bgra: bgra.into(),
+                rendered.map(|(bgra, text_box)| {
+                    let image = SubtitleImage {
+                        width: display.0,
+                        height: display.1,
+                        x: 0,
+                        y: 0,
+                        canvas: display,
+                        bgra: bgra.into(),
+                    };
+                    (image, text_box)
                 })
             };
-            self.drawn = Some((now, display, image.clone()));
-            return image;
+            let shown = image.as_ref().map(|(image, _)| image.clone());
+            self.drawn = Some((now, display, image));
+            return shown;
         }
         // The last bitmap cue that started by now, while it lasts (until its end, or the next cue).
         let at = self.pictures.partition_point(|p| p.start <= position);
@@ -1078,6 +1300,105 @@ mod tests {
         assert_eq!(&image.bgra[..8], &[1; 8]);
         assert_eq!(&image.bgra[20 + 12..20 + 20], &[2; 8]);
         assert!(compose(&[], None).is_none());
+    }
+
+    fn text_box(y: u32, height: u32) -> TextBox {
+        TextBox {
+            x: 100,
+            y,
+            width: 200,
+            height,
+        }
+    }
+
+    #[test]
+    fn a_secondary_moves_above_the_primary_only_when_they_would_meet() {
+        let (place, h) = (SecondaryPlace::AbovePrimary, 720);
+        // Both at the bottom: stacked just above, 8 px (at 720) apart.
+        assert_eq!(
+            secondary_top(text_box(650, 40), Some(640), place, h),
+            640 - 8 - 40
+        );
+        // Already clear of the primary (a sign higher up): left where it is.
+        assert_eq!(secondary_top(text_box(100, 40), Some(640), place, h), 100);
+        // No primary showing: where it was drawn.
+        assert_eq!(secondary_top(text_box(650, 40), None, place, h), 650);
+        // A primary reaching the top: pushed to the edge, not off it.
+        assert_eq!(secondary_top(text_box(650, 40), Some(20), place, h), 0);
+        // Top: as far from the top as it was from the bottom.
+        assert_eq!(
+            secondary_top(text_box(650, 40), Some(640), SecondaryPlace::Top, h),
+            30
+        );
+    }
+
+    #[test]
+    fn a_secondary_text_is_cut_to_its_box() {
+        // A 4x3 picture with one drawn pixel per row at column 1 or 2.
+        let mut bgra = vec![0u8; 4 * 3 * 4];
+        for (row, col) in [(1usize, 1usize), (2, 2)] {
+            bgra[(row * 4 + col) * 4 + 3] = 255;
+        }
+        let image = SubtitleImage {
+            width: 4,
+            height: 3,
+            x: 0,
+            y: 0,
+            canvas: (4, 3),
+            bgra: bgra.into(),
+        };
+        let cut = crop(
+            &image,
+            TextBox {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            },
+            0,
+        );
+        assert_eq!(
+            (cut.width, cut.height, cut.x, cut.y, cut.canvas),
+            (2, 2, 1, 0, (4, 3))
+        );
+        let alpha: Vec<u8> = cut.bgra.chunks(4).map(|p| p[3]).collect();
+        assert_eq!(alpha, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_bitmap_secondary_keeps_its_own_place() {
+        let bitmap = |x: u32, y: u32| Picture {
+            start: Duration::ZERO,
+            end: Some(Duration::from_secs(10)),
+            image: Some(SubtitleImage {
+                width: 10,
+                height: 10,
+                x,
+                y,
+                canvas: (1920, 1080),
+                bgra: vec![255; 400].into(),
+            }),
+        };
+        let active = |picture: Picture| Active {
+            reader: None,
+            caption: (None, 0),
+            style: SubtitleStyle::default(),
+            ass: None,
+            seen: HashSet::new(),
+            pictures: vec![picture],
+            drawn: None,
+        };
+        let mut subtitles = Subtitles::new();
+        subtitles.active = Some(active(bitmap(640, 1000)));
+        subtitles.secondary_active = Some(active(bitmap(640, 990)));
+        let at = Duration::from_secs(1);
+        let shown = subtitles.images(at, at, (1280, 720), (1920, 1080), |_| None);
+        // Where the stream put it, though it meets the primary.
+        assert_eq!(
+            shown.secondary.map(|s| (s.x, s.y, s.canvas)),
+            Some((640, 990, (1920, 1080)))
+        );
+        assert!(shown.primary.is_some());
     }
 
     #[test]

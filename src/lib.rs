@@ -43,7 +43,9 @@ pub use player::{
     VideoTrack,
 };
 pub use record::{RecordError, Recorded, RecordingFinish};
-pub use subtitles::{SubtitleError, SubtitleImage, SubtitleStyle, SubtitleTrack};
+pub use subtitles::{
+    SecondaryPlace, SubtitleError, SubtitleImage, SubtitleImages, SubtitleStyle, SubtitleTrack,
+};
 pub use thumbnail::{ThumbnailError, save_thumbnail};
 #[cfg(feature = "torrents")]
 pub use torrent::TorrentFile;
