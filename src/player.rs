@@ -35,6 +35,7 @@ pub use lumina_video_core::media_info::Variant;
 
 use crate::convert::{Colour, ConvertError, VideoFrame};
 use crate::record::{RecordError, Recorder};
+use crate::subtitle_timing::SubtitleDuration;
 use crate::subtitles::{
     SecondaryPlace, SubtitleError, SubtitleImage, SubtitleImages, SubtitleStyle, SubtitleTrack,
     Subtitles,
@@ -1332,6 +1333,19 @@ impl Player {
     #[must_use]
     pub fn secondary_subtitle_place(&self) -> SecondaryPlace {
         self.subtitles.secondary_place
+    }
+
+    /// How long text subtitles stay (VLC's subtitle duration: normal, longer by a time, longer by a factor, or by
+    /// the length of their text), on both tracks, at most three at once; from the next picture. Bitmap subtitles and
+    /// closed captions keep their own times.
+    pub fn set_subtitle_duration(&mut self, duration: SubtitleDuration) {
+        self.subtitles.set_duration(duration);
+    }
+
+    /// How long text subtitles stay.
+    #[must_use]
+    pub fn subtitle_duration(&self) -> SubtitleDuration {
+        self.subtitles.duration()
     }
 
     /// Shows subtitles `delay_ms` later than their times (earlier when negative; VLC's subtitle delay), within

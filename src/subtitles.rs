@@ -23,6 +23,7 @@ use lumina_video_core::media_backend::{ContainerInfo, StreamKind};
 
 use crate::ass::{Ass, TextBox};
 use crate::ff;
+use crate::subtitle_timing::{SubtitleDuration, TimedCue, retime, text_rank_ms};
 
 /// A subtitle track the player can show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,6 +306,8 @@ pub(crate) struct Subtitles {
     secondary_active: Option<Active>,
     secondary_error: Option<SubtitleError>,
     pub(crate) secondary_place: SecondaryPlace,
+    /// How long text cues stay, on both tracks.
+    duration: SubtitleDuration,
     /// The secondary's last placed image and what it was made from (its drawn pixels, its top), so an unchanged one
     /// is handed out again with the same pixels.
     secondary_placed: Option<(Arc<[u8]>, u32, SubtitleImage)>,
@@ -329,6 +332,7 @@ impl Subtitles {
             secondary_active: None,
             secondary_error: None,
             secondary_place: SecondaryPlace::default(),
+            duration: SubtitleDuration::Normal,
             secondary_placed: None,
             network: crate::network::NetworkOptions::default(),
             text_scale: 1.0,
@@ -480,13 +484,9 @@ impl Subtitles {
             self.secondary_error = None;
         }
         if let Some(origin) = origin {
-            self.active = Some(Active::start(
-                origin,
-                source,
-                position,
-                &self.network,
-                &self.style,
-            )?);
+            let mut active = Active::start(origin, source, position, &self.network, &self.style)?;
+            active.set_duration(self.duration);
+            self.active = Some(active);
         }
         Ok(())
     }
@@ -508,13 +508,9 @@ impl Subtitles {
         self.secondary_placed = None;
         self.secondary = id;
         if let Some(origin) = origin {
-            self.secondary_active = Some(Active::start(
-                origin,
-                source,
-                position,
-                &self.network,
-                &self.style,
-            )?);
+            let mut active = Active::start(origin, source, position, &self.network, &self.style)?;
+            active.set_duration(self.duration);
+            self.secondary_active = Some(active);
         }
         Ok(())
     }
@@ -539,6 +535,21 @@ impl Subtitles {
             self.select_secondary(secondary, source, position)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn duration(&self) -> SubtitleDuration {
+        self.duration
+    }
+
+    /// Text cues on both tracks stay as `duration` says from now on (bitmap cues keep their own times).
+    pub(crate) fn set_duration(&mut self, duration: SubtitleDuration) {
+        self.duration = duration;
+        for active in [&mut self.active, &mut self.secondary_active]
+            .into_iter()
+            .flatten()
+        {
+            active.set_duration(duration);
+        }
     }
 
     /// The position jumped: the reader starts again from there.
@@ -738,7 +749,31 @@ struct Active {
     // The last image libass drew and what for (time, size), and the box its text covers, so an unchanged one is
     // handed out again.
     drawn: Option<(i64, (u32, u32), Option<Drawn>)>,
+    /// The text cues read so far, by start: their times, text and rank, for retiming.
+    cues: Vec<TextCue>,
+    /// How long text cues stay.
+    duration: SubtitleDuration,
+    /// The cue times `[from, to)` whose retimed events libass holds; `None` when they must be added again (a cue
+    /// arrived, the mode changed). Unused in `Normal`, where libass holds every cue at its own time.
+    window: Option<(i64, i64)>,
 }
+
+/// One text cue as read: its file times, the event line after its `ReadOrder`, and its text's rank.
+struct TextCue {
+    start_ms: i64,
+    duration_ms: i64,
+    line: String,
+    rank_ms: u32,
+}
+
+/// The `Text` field of an event line after its `ReadOrder` (`Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`).
+fn event_text(line: &str) -> &str {
+    line.splitn(8, ',').nth(7).unwrap_or("")
+}
+
+/// Cues this far around the position are in libass while retimed (the reader's own lookback and read-ahead).
+const WINDOW_BACK_MS: i64 = 10_000;
+const WINDOW_AHEAD_MS: i64 = 30_000;
 
 /// A text track's picture and the box its text covers in it.
 type Drawn = (SubtitleImage, TextBox);
@@ -768,6 +803,9 @@ impl Active {
                     seen: HashSet::new(),
                     pictures: Vec::new(),
                     drawn: None,
+                    cues: Vec::new(),
+                    duration: SubtitleDuration::Normal,
+                    window: None,
                 });
             }
         };
@@ -779,6 +817,9 @@ impl Active {
             seen: HashSet::new(),
             pictures: Vec::new(),
             drawn: None,
+            cues: Vec::new(),
+            duration: SubtitleDuration::Normal,
+            window: None,
         })
     }
 
@@ -867,8 +908,81 @@ impl Active {
         if !self.seen.insert((start_ms, text.to_owned())) {
             return;
         }
-        let line = format!("{},{text}", self.seen.len());
-        ass.add_event(line.as_bytes(), start_ms, duration_ms);
+        let at = self.cues.partition_point(|c| c.start_ms <= start_ms);
+        self.cues.insert(
+            at,
+            TextCue {
+                start_ms,
+                duration_ms,
+                line: text.to_owned(),
+                rank_ms: text_rank_ms(event_text(text)),
+            },
+        );
+        if self.duration == SubtitleDuration::Normal {
+            let line = format!("{},{text}", self.seen.len());
+            ass.add_event(line.as_bytes(), start_ms, duration_ms);
+        } else {
+            // Its neighbours' ends may change: all are added again at the next picture.
+            self.window = None;
+        }
+        self.drawn = None;
+    }
+
+    /// Text cues stay as `duration` says from now on.
+    fn set_duration(&mut self, duration: SubtitleDuration) {
+        if duration == self.duration {
+            return;
+        }
+        self.duration = duration;
+        self.window = None;
+        self.drawn = None;
+        if duration == SubtitleDuration::Normal
+            && let Some(ass) = self.ass.as_mut()
+            && self.reader.is_some()
+        {
+            // Back to every cue at its own time, as `add_text` keeps them in Normal.
+            ass.clear_events();
+            for (n, c) in self.cues.iter().enumerate() {
+                let line = format!("{},{}", n + 1, c.line);
+                ass.add_event(line.as_bytes(), c.start_ms, c.duration_ms);
+            }
+        }
+    }
+
+    /// Retimed modes: libass holds the cues around `now_ms` with their new ends, added again when a cue arrived, the
+    /// mode changed, or playback left the window (a seek, or 20 s of playing).
+    fn retime_around(&mut self, now_ms: i64) {
+        if self.duration == SubtitleDuration::Normal || self.reader.is_none() {
+            return;
+        }
+        let inside = self.window.is_some_and(|(from, to)| {
+            now_ms >= from && now_ms.saturating_add(WINDOW_AHEAD_MS / 3) <= to
+        });
+        let Some(ass) = self.ass.as_mut().filter(|_| !inside) else {
+            return;
+        };
+        let timed: Vec<TimedCue> = self
+            .cues
+            .iter()
+            .map(|c| TimedCue {
+                start_ms: c.start_ms,
+                stop_ms: c.start_ms.saturating_add(c.duration_ms.max(0)),
+                rank_ms: c.rank_ms,
+            })
+            .collect();
+        let stops = retime(&timed, self.duration);
+        let (from, to) = (
+            now_ms.saturating_sub(WINDOW_BACK_MS),
+            now_ms.saturating_add(WINDOW_AHEAD_MS),
+        );
+        ass.clear_events();
+        for (n, (c, stop)) in self.cues.iter().zip(stops).enumerate() {
+            if c.start_ms < to && stop > from {
+                let line = format!("{},{}", n + 1, c.line);
+                ass.add_event(line.as_bytes(), c.start_ms, stop - c.start_ms);
+            }
+        }
+        self.window = Some((from, to));
         self.drawn = None;
     }
 
@@ -899,8 +1013,9 @@ impl Active {
         display: (u32, u32),
         video: (u32, u32),
     ) -> Option<SubtitleImage> {
+        let now = i64::try_from(position.as_millis()).unwrap_or(i64::MAX);
+        self.retime_around(now);
         if let Some(ass) = self.ass.as_mut() {
-            let now = i64::try_from(position.as_millis()).unwrap_or(i64::MAX);
             if let Some((at, size, image)) = &self.drawn
                 && *at == now
                 && *size == display
@@ -1365,6 +1480,64 @@ mod tests {
         assert_eq!(alpha, [255, 0, 0, 255]);
     }
 
+    /// A long film retimed: libass is given the cues around the position again as it moves on (and after jumps),
+    /// so a cue minutes in still shows with its new end.
+    #[test]
+    fn retimed_cues_follow_the_position_through_a_long_film() {
+        let (cue_tx, cues) = sync_channel(1);
+        drop(cue_tx);
+        let (seeks, _) = sync_channel(1);
+        let mut active = Active {
+            reader: Some(Reader {
+                cues,
+                seeks,
+                playhead: Arc::new(AtomicU64::new(0)),
+                stop: Arc::new(AtomicBool::new(false)),
+                thread: None,
+            }),
+            caption: (None, 0),
+            style: SubtitleStyle::default(),
+            ass: Ass::new(CAPTION_HEADER.as_bytes()),
+            seen: HashSet::new(),
+            pictures: Vec::new(),
+            drawn: None,
+            cues: Vec::new(),
+            duration: SubtitleDuration::Normal,
+            window: None,
+        };
+        // A 200 ms cue every 5 s for five minutes.
+        for i in 0..60i64 {
+            active.add_text(i * 5000, 200, &format!("{i},0,Default,,0,0,0,,Cue {i}"));
+        }
+        active.set_duration(SubtitleDuration::LongerTimes { factor: 3.0 });
+        let size = (640, 360);
+        // 350 ms in: shown only retimed (×3 is 600 ms, less the trim). Forward through it all, then jumps back.
+        let times = (0..60).chain([3, 40, 7, 59]).map(|i: i64| i * 5000 + 350);
+        for t in times {
+            let at = Duration::from_millis(u64::try_from(t).unwrap());
+            assert!(active.image(at, size, size).is_some(), "at {t} ms");
+            // And not between cues.
+            let gap = Duration::from_millis(u64::try_from(t + 2000).unwrap());
+            assert!(
+                active.image(gap, size, size).is_none(),
+                "at {} ms",
+                t + 2000
+            );
+        }
+        // Back to the file's times: 350 ms in is past a 200 ms cue.
+        active.set_duration(SubtitleDuration::Normal);
+        assert!(
+            active
+                .image(Duration::from_millis(250_350), size, size)
+                .is_none()
+        );
+        assert!(
+            active
+                .image(Duration::from_millis(250_100), size, size)
+                .is_some()
+        );
+    }
+
     #[test]
     fn a_bitmap_secondary_keeps_its_own_place() {
         let bitmap = |x: u32, y: u32| Picture {
@@ -1387,6 +1560,9 @@ mod tests {
             seen: HashSet::new(),
             pictures: vec![picture],
             drawn: None,
+            cues: Vec::new(),
+            duration: SubtitleDuration::Normal,
+            window: None,
         };
         let mut subtitles = Subtitles::new();
         subtitles.active = Some(active(bitmap(640, 1000)));
@@ -1432,6 +1608,9 @@ mod tests {
             seen: HashSet::new(),
             pictures: Vec::new(),
             drawn: None,
+            cues: Vec::new(),
+            duration: SubtitleDuration::Normal,
+            window: None,
         };
         let at = |secs: f64| Duration::from_secs_f64(secs);
         active.add_picture(picture(1, Some(3), true), at(0.0));

@@ -1,0 +1,26 @@
+# The fuzz targets (AGENTS.md section 5: every parser of untrusted input gets one). Their own workspace, as
+# `cargo fuzz` expects, so libFuzzer never enters the library's build; each target includes the pure module it tests
+# by path, so none of them builds FFmpeg or GPUI. Run them with `scripts/fuzz.sh` (stable Rust) or
+# `cargo fuzz run <target>` (nightly).
+[package]
+name = "gpui-video-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "subtitle_timing"
+path = "fuzz_targets/subtitle_timing.rs"
+test = false
+doc = false
+bench = false

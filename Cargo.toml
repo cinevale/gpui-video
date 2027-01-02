@@ -57,6 +57,9 @@ hwdec = ["lumina-video-core/hwmedia", "dep:hwmedia"]
 pkg-config = "0.3"
 
 [dev-dependencies]
+# Property tests of the subtitle timing rules (AGENTS.md section 10); the version the app already uses; MIT/Apache-2.0,
+# pure Rust.
+proptest = { version = "1", default-features = false, features = ["std"] }
 # Opens a real window for examples/play.rs: the platform backend (X11 and Wayland on Linux).
 gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "330c43a372587db506478efa81c7800435d18c2a", default-features = false, features = ["x11", "wayland"] }
 

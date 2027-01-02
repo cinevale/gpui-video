@@ -16,6 +16,7 @@ mod ff;
 pub mod network;
 pub mod player;
 mod record;
+pub mod subtitle_timing;
 pub mod subtitles;
 pub mod thumbnail;
 #[cfg(feature = "torrents")]
@@ -43,6 +44,7 @@ pub use player::{
     VideoTrack,
 };
 pub use record::{RecordError, Recorded, RecordingFinish};
+pub use subtitle_timing::SubtitleDuration;
 pub use subtitles::{
     SecondaryPlace, SubtitleError, SubtitleImage, SubtitleImages, SubtitleStyle, SubtitleTrack,
 };

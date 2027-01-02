@@ -1,2 +1,5 @@
 /target
 /handover
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts

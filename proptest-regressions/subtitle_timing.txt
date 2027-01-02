@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f4c1af492e27f05fdc996719390189e6b9562f9855d54e8b7dc1bc54ed7ea392 # shrinks to cues = [TimedCue { start_ms: 197845, stop_ms: 204825, rank_ms: 0 }, TimedCue { start_ms: 201824, stop_ms: 210865, rank_ms: 0 }, TimedCue { start_ms: 201824, stop_ms: 201824, rank_ms: 0 }, TimedCue { start_ms: 292205, stop_ms: 292205, rank_ms: 0 }], mode = LongerTimes { factor: 13.661894 }
